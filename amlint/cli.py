@@ -1172,16 +1172,19 @@ def _missed_json(missed, loaded) -> dict:
 
 def _replay_json(result, history, old, new) -> dict:
     from .history import format_time
+    from .replay import KINDS
 
     def outcome(o, loaded):
         return {"receivers": o.receivers, "missed": [_missed_json(m, loaded) for m in o.missed]}
+
+    def shifts(items, loaded):
+        return [{**_missed_json(s.held, loaded), "seconds": round(s.seconds)} for s in items]
 
     return {
         "history": {"start": format_time(history.start), "end": format_time(history.end),
                     "step": history.step, "first_alert": format_time(history.alerts[0].start)},
         "alerts": result.alerts,
-        "losing": result.losing,
-        "gaining": result.gaining,
+        **{kind: result.count(kind) for kind in KINDS},
         "unchanged": result.unchanged,
         "changes": [{
             "alertname": c.alertname,
@@ -1189,6 +1192,8 @@ def _replay_json(result, history, old, new) -> dict:
             "count": c.count,
             "lost": [_missed_json(m, new) for m in c.lost],
             "gained": [_missed_json(m, old) for m in c.gained],
+            "later": shifts(c.later, new),
+            "sooner": shifts(c.sooner, old),
             "undelivered": c.undelivered,
             "example": {"labels": c.example.labels, "start": format_time(c.example.start),
                         "end": format_time(c.example.end)},
@@ -1202,17 +1207,30 @@ def _replay_json(result, history, old, new) -> dict:
 
 def _missed_text(missed, loaded, path) -> str:
     """Why a receiver doesn't get an alert, in a few words; empty when no route leads there."""
-    from . import replay
+    from . import notifications
     names = ", ".join(missed.intervals)
-    if missed.reason == replay.INHIBITED:
+    if missed.reason == notifications.INHIBITED:
         line, col = loaded.locate(missed.rule)
         return (f"inhibited by {missed.rule} ({_display(path)}:{line}:{col}) while "
                 f"{_format_labels(missed.source)} fires")
     return {
-        replay.MUTED: f"muted by {names}",
-        replay.INACTIVE: f"outside {names}",
-        replay.NO_INTEGRATION: "has no integration",
+        notifications.MUTED: f"muted by {names}",
+        notifications.INACTIVE: f"outside {names}",
+        notifications.RESOLVED: "resolved before its group was sent",
+        notifications.NO_INTEGRATION: "no integration",
     }.get(missed.reason, "")
+
+
+def _rough_duration(seconds) -> str:
+    """A duration in its two biggest units, such as 2d 4h."""
+    parts = []
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60), ("s", 1)):
+        n, seconds = divmod(round(seconds), size)
+        if n or parts:
+            parts.append(f"{n}{unit}" if n else "")
+        if len(parts) == 2:
+            break
+    return " ".join(filter(None, parts))
 
 
 def _print_replay(result, history, old, new, args) -> None:
@@ -1229,8 +1247,10 @@ def _print_replay(result, history, old, new, args) -> None:
                   soft_wrap=True)
     if not result.changes:
         console.print("  [bold green]✓[/bold green]  Every alert reaches the same receivers.\n")
-    for title, changes in (("Alerts that lose a receiver", [c for c in result.changes if c.lost]),
-                           ("Other changes", [c for c in result.changes if not c.lost])):
+    for title, kinds in (("Alerts that lose a receiver", ("losing",)),
+                         ("Alerts that come later", ("later",)),
+                         ("Other changes", ("gaining", "sooner"))):
+        changes = [c for c in result.changes if c.kind in kinds]
         if not changes:
             continue
         console.print(Rule(f"[bold]{title}[/bold]", style="dim"))
@@ -1249,11 +1269,18 @@ def _print_replay(result, history, old, new, args) -> None:
                 console.print(f"    [green]+ {escape(m.receiver)}[/green]"
                               + (f"  [dim]before: {escape(why)}[/dim]" if why else ""),
                               soft_wrap=True)
+            for shifts, how, loaded, path in ((c.later, "later:", new, args.new),
+                                              (c.sooner, "sooner, before:", old, args.old)):
+                for s in shifts:
+                    text = (f"{'up to ' if c.count > 1 else ''}{_rough_duration(s.seconds)} {how} "
+                            f"{_missed_text(s.held, loaded, path)}")
+                    console.print(f"    [yellow]~ {escape(s.held.receiver)}[/yellow]"
+                                  f"  [dim]{escape(text)}[/dim]", soft_wrap=True)
             if c.undelivered:
                 lost = {m.receiver for m in c.lost}
-                routed = "; ".join(f"{m.receiver} {_missed_text(m, new, args.new)}"
+                routed = "; ".join(f"{m.receiver}: {_missed_text(m, new, args.new)}"
                                    for m in c.new.missed if m.receiver not in lost)
-                console.print("    [bold red]nobody gets it when it fires[/bold red]"
+                console.print("    [bold red]nobody gets it[/bold red]"
                               + (f"  [dim]{escape(routed)}[/dim]" if routed else ""),
                               soft_wrap=True)
             other = {k: v for k, v in c.example.labels.items()
@@ -1266,9 +1293,13 @@ def _print_replay(result, history, old, new, args) -> None:
     _print_notifications(result.notifications)
     if result.changes:
         console.print(Rule(style="dim"))
-        console.print(f"  [red]{result.losing} lose a receiver[/red]"
-                      f"  ·  [green]{result.gaining} only gain one[/green]"
-                      f"  ·  {result.unchanged} unchanged\n")
+        later, sooner = result.count("later"), result.count("sooner")
+        console.print(f"  [red]{result.count('losing')} lose a receiver[/red]"
+                      + (f"  ·  [yellow]{later} come{'s' if later == 1 else ''} later[/yellow]"
+                         if later else "")
+                      + f"  ·  [green]{result.count('gaining')} only gain one[/green]"
+                      + (f"  ·  {sooner} come{'s' if sooner == 1 else ''} sooner" if sooner else "")
+                      + f"  ·  {result.unchanged} unchanged\n")
 
 
 def _print_notifications(counts) -> None:
@@ -1348,7 +1379,7 @@ def _cmd_replay(args) -> int:
         print(json.dumps(_replay_json(result, history, old, new), ensure_ascii=False, indent=2))
     else:
         _print_replay(result, history, old, new, args)
-    return 1 if result.losing and not args.exit_zero else 0
+    return 1 if result.count("losing") and not args.exit_zero else 0
 
 
 def _cmd_list():

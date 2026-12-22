@@ -6,6 +6,7 @@ import random
 import socket
 import threading
 import time
+from collections import defaultdict
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
@@ -14,10 +15,10 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from amlint import history, notifications
-from amlint.cli import main
+from amlint.cli import _rough_duration, main
 from amlint.history import DAY, MAX_POINTS, Alert, History, HistoryError, chunks, fetch
 from amlint.notifications import Firing
-from amlint.replay import Side, replay
+from amlint.replay import KINDS, Side, replay
 
 
 def at(text: str) -> int:
@@ -144,15 +145,27 @@ def run_json(capsys, *argv):
     return code, json.loads(out)
 
 
+MINUTE, HOUR = 60, 3600
+
+
 def side(**cfg):
     cfg.setdefault("route", {"receiver": "default"})
     return Side(cfg)
 
 
+def _history(*alerts):
+    """A history of alerts given as (labels, start, end), that ends a day after the last one."""
+    ordered = sorted((Alert(*a) for a in alerts), key=lambda a: a.start)
+    return History(0, max(a.end for a in ordered) + DAY, 60, ordered)
+
+
+def outcomes(cfg_side, *alerts):
+    return cfg_side.play(_history(*alerts))[0]
+
+
 def receivers(cfg_side, *alerts):
     """The receivers of each (labels, start, end), under one config."""
-    ordered = sorted((Alert(*a) for a in alerts), key=lambda a: a.start)
-    return [o.receivers for o in cfg_side.outcomes(ordered)]
+    return [o.receivers for o in outcomes(cfg_side, *alerts)]
 
 
 # ── Reading the history ──────────────────────────────────────────────
@@ -219,30 +232,46 @@ NODE_DOWN = {"source_matchers": ['alertname="NodeDown"'],
              "target_matchers": ['alertname="DiskFull"'], "equal": ["instance"]}
 
 
-def test_inhibited_by_an_alert_that_fires_at_the_same_time():
-    s = side(receivers=RECEIVERS, inhibit_rules=[NODE_DOWN])
+def test_an_alert_inhibited_until_it_resolves_reaches_nobody():
+    s = side(receivers=RECEIVERS, inhibit_rules=[NODE_DOWN],
+             route={"receiver": "default", "group_by": ["alertname"]})
     disk = {"alertname": "DiskFull", "instance": "a"}
     node = {"alertname": "NodeDown", "instance": "a"}
-    assert receivers(s, (node, 0, 600), (disk, 300, 900)) == [["default"], []]
-    assert receivers(s, (node, 300, 600), (disk, 300, 900)) == [["default"], []]  # both start
-    assert receivers(s, (node, 0, 300), (disk, 300, 900)) == [["default"], []]  # last seen then
-    # the source was over, isn't there yet, or is on another instance
+    assert receivers(s, (node, 0, 900), (disk, 300, 900)) == [["default"], []]
+    assert receivers(s, (node, 300, 900), (disk, 300, 900)) == [["default"], []]  # both start
+    # the source was over, came after the notification, or is on another instance
     assert receivers(s, (node, 0, 240), (disk, 300, 900)) == [["default"], ["default"]]
     assert receivers(s, (disk, 300, 900), (node, 360, 900)) == [["default"], ["default"]]
-    assert receivers(s, ({**node, "instance": "b"}, 0, 600), (disk, 300, 900)) \
+    assert receivers(s, ({**node, "instance": "b"}, 0, 900), (disk, 300, 900)) \
         == [["default"], ["default"]]
 
 
+def test_an_alert_that_outlives_its_inhibition_comes_later():
+    s = side(receivers=RECEIVERS, inhibit_rules=[NODE_DOWN],
+             route={"receiver": "default", "group_by": ["alertname"]})
+    node = {"alertname": "NodeDown", "instance": "a"}
+    disk = {"alertname": "DiskFull", "instance": "a"}
+    fate = outcomes(s, (node, 0, 600), (disk, 300, 1800))[1].got["default"]
+    # resolved at some point before 660, so it is in the flush after that
+    assert (fate.got, fate.held.reason, fate.held.source) == (330 + 600, "inhibited", node)
+    # the first notification had it, so what inhibits it later makes no difference
+    fate = outcomes(s, (disk, 300, 1800), (node, 360, 900), ({**disk, "instance": "b"}, 500, 1800)
+                    )[0].got["default"]
+    assert (fate.got, fate.held) == (330, None)
+
+
 def test_inhibition_shows_its_rule_and_source():
-    s = side(receivers=RECEIVERS, inhibit_rules=[NODE_DOWN])
+    s = side(receivers=RECEIVERS, inhibit_rules=[
+        {"source_matchers": ['alertname="Other"'], "target_matchers": ['alertname="DiskFull"']},
+        NODE_DOWN])
     node = {"alertname": "NodeDown", "instance": "a", "severity": "critical"}
-    alerts = [Alert(node, 0, 600), Alert({"alertname": "DiskFull", "instance": "a"}, 60, 600)]
-    (missed,) = s.outcomes(alerts)[1].missed
+    (missed,) = outcomes(s, (node, 0, 900), ({**node, "severity": "none"}, 60, 120),
+                         ({"alertname": "DiskFull", "instance": "a"}, 360, 600))[2].missed
     assert (missed.receiver, missed.reason, missed.rule, missed.source) \
-        == ("default", "inhibited", "inhibit_rules[0]", node)
+        == ("default", "inhibited", "inhibit_rules[1]", node)
 
 
-def test_mute_and_active_time_intervals_when_the_alert_fired():
+def test_mute_and_active_time_intervals():
     s = side(
         receivers=RECEIVERS,
         route={"receiver": "default", "routes": [
@@ -258,7 +287,7 @@ def test_mute_and_active_time_intervals_when_the_alert_fired():
     )
 
     def got(team, when):
-        (outcome,) = s.outcomes([Alert({"team": team}, at(when), at(when) + 60)])
+        (outcome,) = outcomes(s, ({"team": team}, at(when), at(when) + 60))
         return outcome.receivers, [(m.receiver, m.reason, m.intervals) for m in outcome.missed]
     assert got("a", "2026-12-18 23:59") == (["slack"], [])  # Friday
     assert got("a", "2026-12-19 00:00") == ([], [("slack", "muted", ("weekends",))])
@@ -268,20 +297,45 @@ def test_mute_and_active_time_intervals_when_the_alert_fired():
     assert got("b", "2026-12-18 07:00") == (["pager"], [])
     assert got("b", "2026-12-18 16:00") == outside  # the end is excluded
     assert got("b", "2026-07-17 06:00") == (["pager"], [])
+    # one that fires all weekend comes on Monday, at the first flush after the interval
+    (outcome,) = outcomes(s, ({"team": "a"}, at("2026-12-19 10:01"), at("2026-12-21 10:00")))
+    fate = outcome.got["slack"]
+    assert (fate.got, fate.held.reason) == (at("2026-12-21 00:01") + 30, "muted")
 
 
-def test_a_receiver_reached_twice_gets_the_alert_unless_both_routes_are_muted():
-    always = {"name": "always", "time_intervals": [{}]}
-    muted = {"receiver": "slack", "continue": True, "mute_time_intervals": ["always"]}
-    s = side(receivers=RECEIVERS, time_intervals=[always],
-             route={"receiver": "default", "routes": [muted, {"receiver": "slack"}]})
-    (outcome,) = s.outcomes([Alert({}, 0, 60)])
-    assert (outcome.receivers, outcome.missed) == (["slack"], [])
+NIGHT = [{"name": "night", "time_intervals": [
+    {"times": [{"start_time": "00:00", "end_time": "06:00"}]}]}]
+
+
+@pytest.mark.parametrize("hours", [1, 8])
+def test_a_receiver_reached_twice_gets_the_alert_from_the_first_route_that_sends_it(hours):
+    muted = {"receiver": "slack", "continue": True, "mute_time_intervals": ["night"]}
+    open_ = {"receiver": "slack", "continue": True}
+    for routes in ([muted, open_], [open_, muted]):
+        s = side(receivers=RECEIVERS, time_intervals=NIGHT,
+                 route={"receiver": "default", "routes": routes})
+        (outcome,) = outcomes(s, ({}, 0, hours * HOUR))
+        assert (outcome.receivers, outcome.missed) == (["slack"], [])
+        assert (outcome.got["slack"].got, outcome.got["slack"].held) == (30, None)
+
+
+def test_the_reason_is_the_first_thing_that_stops_an_alert():
+    s = side(receivers=RECEIVERS, time_intervals=NIGHT, inhibit_rules=[NODE_DOWN],
+             route={"receiver": "slack", "group_by": ["..."], "group_wait": "2m",
+                    "mute_time_intervals": ["night"]})
+    node = {"alertname": "NodeDown", "instance": "a"}
+    got = outcomes(s, (node, 0, HOUR), ({"alertname": "DiskFull", "instance": "a"}, 0, HOUR),
+                   ({"alertname": "Brief"}, 0, 60))
+    # as in Alertmanager: gone before the flush, then inhibited, then muted
+    assert [o.missed[0].reason for o in got] == ["muted", "inhibited", "resolved"]
 
 
 def _replay(old, new, *alerts):
-    ordered = sorted((Alert(*a) for a in alerts), key=lambda a: a.start)
-    return replay(History(0, 1000, 60, ordered), old, new)
+    return replay(_history(*alerts), old, new)
+
+
+def counts(result):
+    return {kind: result.count(kind) for kind in KINDS if result.count(kind)}
 
 
 def test_a_receiver_without_integrations_gets_nothing():
@@ -303,8 +357,9 @@ def test_a_receiver_without_integrations_gets_nothing():
 
 
 def test_alerts_with_the_same_change_are_one_entry_with_their_common_labels():
-    old = side(receivers=RECEIVERS, route={"receiver": "pager"})
-    new = side(receivers=RECEIVERS, route={"receiver": "pager", "routes": [
+    each = {"receiver": "pager", "group_by": ["..."]}
+    old = side(receivers=RECEIVERS, route=each)
+    new = side(receivers=RECEIVERS, route={**each, "routes": [
         {"receiver": "slack", "matchers": ['severity="warning"']}]})
     result = _replay(
         old, new,
@@ -318,7 +373,7 @@ def test_alerts_with_the_same_change_are_one_entry_with_their_common_labels():
         ("B", {"severity": "warning", "team": "x"}, 1),
     ]
     assert result.changes[0].example.start == 120  # the latest
-    assert (result.alerts, result.losing, result.gaining, result.unchanged) == (4, 3, 0, 1)
+    assert (result.alerts, counts(result), result.unchanged) == (4, {"losing": 3}, 1)
 
 
 def test_alerts_left_with_nobody_come_first_then_other_losses_then_gains():
@@ -331,16 +386,74 @@ def test_alerts_left_with_nobody_come_first_then_other_losses_then_gains():
     old = routes(to("Moved", "pager"), to("Gone", "pager"))
     new = routes(to("Moved", "slack"), to("Gone", "null"),
                  to("More", "default", **{"continue": True}), to("More", "slack"))
-    result = _replay(old, new, *(({"alertname": name}, t, t) for t, name in enumerate(
+    result = _replay(old, new, *(({"alertname": name, "n": str(t)}, t, t) for t, name in enumerate(
         ["More", "More", "More", "Moved", "Moved", "Gone", "Same"])))
     assert [c.alertname for c in result.changes] == ["Gone", "Moved", "More"]
-    assert (result.losing, result.gaining, result.unchanged) == (3, 3, 1)
+    assert (counts(result), result.unchanged) == ({"losing": 3, "gaining": 3}, 1)
+
+
+def test_an_alert_held_back_comes_later_or_is_lost():
+    route = {"receiver": "slack", "group_by": ["..."]}
+    plain = side(receivers=RECEIVERS, route=route)
+    muted = side(receivers=RECEIVERS, time_intervals=NIGHT,
+                 route={**route, "mute_time_intervals": ["night"]})
+    alerts = [({"alertname": "A", "pod": "1"}, HOUR, 7 * HOUR),
+              ({"alertname": "A", "pod": "2"}, 5 * HOUR, 7 * HOUR),
+              ({"alertname": "A", "pod": "3"}, 2 * HOUR, 3 * HOUR),
+              ({"alertname": "A", "pod": "4"}, 8 * HOUR, 9 * HOUR)]
+    result = _replay(plain, muted, *alerts)
+    lost, later = result.changes
+    assert (lost.count, lost.undelivered, lost.lost[0].reason) == (1, True, "muted")
+    assert (later.count, later.undelivered, later.lost, later.sooner) == (2, False, [], [])
+    # the longest wait, though the latest alert is the example
+    (shift,) = later.later
+    assert (shift.held.receiver, shift.held.intervals, shift.seconds) \
+        == ("slack", ("night",), 5 * HOUR)
+    assert later.example.labels["pod"] == "2"
+    assert (counts(result), result.unchanged) == ({"losing": 1, "later": 2}, 1)
+    # and the other way around
+    result = _replay(muted, plain, *alerts)
+    assert [(c.kind, c.count) for c in result.changes] == [("gaining", 1), ("sooner", 2)]
+    assert result.changes[1].sooner == later.later and result.changes[1].later == []
+
+
+def test_a_wait_that_both_configs_have_is_no_change():
+    def muted(**more):
+        return side(receivers=RECEIVERS, time_intervals=NIGHT, route={
+            "receiver": "slack", "mute_time_intervals": ["night"], **more})
+    # the groups are flushed at other moments, which says nothing about the alerts
+    alerts = [({"alertname": name}, HOUR + start, 7 * HOUR)
+              for name, start in (("A", 0), ("B", 100), ("C", 200))]
+    old, new = muted(), muted(group_by=["alertname"])
+    got = [[o.got["slack"].got for o in outcomes(s, *alerts)] for s in (old, new)]
+    assert got[0] != got[1]
+    assert not _replay(old, new, *alerts).changes and not _replay(new, old, *alerts).changes
+
+
+def test_only_a_wait_for_an_inhibition_or_interval_is_listed():
+    def with_rules(*rules, **more):
+        return side(receivers=RECEIVERS, inhibit_rules=list(rules), route={
+            "receiver": "slack", "group_by": ["alertname"], **more})
+    alerts = [({"alertname": "NodeDown", "instance": "a"}, 0, 120),
+              ({"alertname": "DiskFull", "instance": "a"}, 0, HOUR)]
+    # held back for one group_interval, the shortest there is
+    (change,) = _replay(with_rules(), with_rules(NODE_DOWN), *alerts).changes
+    assert (change.alertname, change.later[0].seconds) == ("DiskFull", 5 * MINUTE)
+    slow = with_rules(group_wait="20m")
+    (change,) = _replay(with_rules(), slow, *alerts).changes
+    assert (change.alertname, change.lost[0].reason) == ("NodeDown", "resolved")
+
+
+def test_a_short_alert_that_joins_a_group_is_lost():
+    alerts = [({"alertname": "Long"}, 0, HOUR), ({"alertname": "Short"}, 60, 120)]
+    apart = side(receivers=RECEIVERS, route={"receiver": "slack", "group_by": ["alertname"]})
+    together = side(receivers=RECEIVERS, route={"receiver": "slack"})
+    (change,) = _replay(apart, together, *alerts).changes
+    assert (change.alertname, change.lost[0].reason, change.undelivered) \
+        == ("Short", "resolved", True)
 
 
 # ── Notifications ────────────────────────────────────────────────────
-
-MINUTE, HOUR = 60, 3600
-
 
 def sent(route, *alerts, until=30 * DAY, receivers=None, **cfg):
     """What the receiver "r" gets, as (time, firing, resolved) with the alerts' names, for alerts
@@ -412,7 +525,7 @@ def test_only_integrations_with_send_resolved_say_so():
                                       {"url": "http://b"}]}]
     side = Side({"route": {"receiver": "r"}, "receivers": receivers})
     history = History(0, DAY, 60, [Alert({"alertname": "A"}, 0, HOUR)])
-    assert side.notifications(history) == {
+    assert side.play(history)[1] == {
         ("r", "slack"): 1, ("r", "pagerduty"): 2, ("r", "webhook"): 3}
 
 
@@ -421,7 +534,7 @@ def test_grafana_contact_points_are_counted_by_their_type():
         {"name": "r", "grafana_managed_receiver_configs": [
             {"type": "slack"}, {"type": "email", "disableResolveMessage": True}]}]})
     history = History(0, DAY, 60, [Alert({"alertname": "A"}, 0, HOUR)])
-    assert side.notifications(history) == {("r", "slack"): 2, ("r", "email"): 1}
+    assert side.play(history)[1] == {("r", "slack"): 2, ("r", "email"): 1}
 
 
 INHIBIT = {"inhibit_rules": [{"source_matchers": ['alertname="Source"'],
@@ -448,25 +561,23 @@ def test_an_alert_that_resolved_unseen_is_not_new_when_it_comes_back():
 
 
 def test_a_muted_route_sends_when_the_interval_ends():
-    night = [{"name": "night", "time_intervals": [
-        {"times": [{"start_time": "00:00", "end_time": "06:00"}]}]}]
     alerts = [("A", 0, 7 * HOUR), ("B", 0, HOUR)]  # from midnight, 1970-01-01
-    assert sent({"mute_time_intervals": ["night"]}, *alerts, time_intervals=night)[0] == (
+    assert sent({"mute_time_intervals": ["night"]}, *alerts, time_intervals=NIGHT)[0] == (
         6 * HOUR + 30, "A", "")
-    assert sent({"active_time_intervals": ["night"]}, *alerts, time_intervals=night) == [
+    assert sent({"active_time_intervals": ["night"]}, *alerts, time_intervals=NIGHT) == [
         (30, "A B", ""), (HOUR + 30, "A", "B"), (5 * HOUR + 5 * MINUTE + 30, "A", "")]
 
 
-def test_skipping_quiet_flushes_changes_nothing(monkeypatch):
-    rng = random.Random(3)
+def _busy_day(seed):
+    """A config with everything that can hold alerts back, and a random day of alerts."""
+    rng = random.Random(seed)
     cfg = {"route": {"receiver": "r", "group_by": ["alertname"], "routes": [
                {"matchers": ['team="x"'], "receiver": "s", "group_by": [], "continue": True,
                 "repeat_interval": "50m", "mute_time_intervals": ["odd"]},
-               {"matchers": ['team=~"x|y"'], "group_interval": "3m", "repeat_interval": "40m",
-                "active_time_intervals": ["odd"]}]},
-           "receivers": [{"name": "r", "webhook_configs": [{"url": "http://r"}]},
-                         {"name": "s", "slack_configs": [{"channel": "#s"}],
-                          "webhook_configs": [{"url": "http://s"}]}],
+               {"matchers": ['team=~"x|y"'], "receiver": "t", "group_interval": "3m",
+                "repeat_interval": "40m", "active_time_intervals": ["odd"]}]},
+           "receivers": [{"name": name, "webhook_configs": [{"url": "http://" + name}]}
+                         for name in "rst"],
            "inhibit_rules": [{"source_matchers": ['alertname="A"'],
                               "target_matchers": ['team=~".+"'], "equal": ["team"]}],
            "time_intervals": [{"name": "odd", "time_intervals": [
@@ -475,19 +586,76 @@ def test_skipping_quiet_flushes_changes_nothing(monkeypatch):
     fired = []
     for name in "ABC":
         for team in ("x", "y", ""):
-            at = 0
-            while at < DAY:
-                start = at + rng.randrange(1, 90) * MINUTE
-                at = start + rng.randrange(1, 200) * MINUTE
-                fired.append(Firing({"alertname": name, "team": team}, start, at))
-    side = Side(cfg)
-    quick = list(side.notifier.notifications(fired, DAY))
+            end = 0
+            while end < DAY:
+                start = end + rng.choice([1, 3, 90]) * MINUTE + rng.randrange(60)
+                end = start + rng.choice([1, 4, 30, 200]) * MINUTE + rng.randrange(60)
+                fired.append(Firing({"alertname": name, "team": team}, start, end))
+    return cfg, sorted(fired, key=lambda a: a.start)
+
+
+def test_skipping_quiet_flushes_changes_nothing(monkeypatch):
+    cfg, fired = _busy_day(3)
+    cfg["receivers"][1]["slack_configs"] = [{"channel": "#s"}]
+    notifier = Side(cfg).notifier
+
+    def play():
+        sent = []
+        return notifier.play(fired, DAY, sent.append), sent
+    fates, quick = play()
     assert len(quick) > 100
     assert {n.reason for n in quick} == {
         notifications.FIRST, notifications.NEW_ALERTS, notifications.SOME_RESOLVED,
         notifications.ALL_RESOLVED, notifications.REPEAT}
     monkeypatch.setattr(notifications, "ceil", lambda flushes: 1)  # visit every one
-    assert list(side.notifier.notifications(fired, DAY)) == quick
+    assert play() == (fates, quick)
+
+
+def test_the_order_of_the_alerts_makes_no_difference():
+    cfg, fired = _busy_day(1)
+    notifier = Side(cfg).notifier
+    mixed = random.Random(1).sample(fired, len(fired))
+
+    def play(alerts):
+        sent = []
+        fates = notifier.play(alerts, DAY, lambda n: sent.append(
+            (n.at, n.integration.receiver, sorted(map(str, n.firing)))))
+        return sorted(sent), sorted(zip([(a.key, a.start) for a in alerts], map(str, fates)))
+    assert play(mixed) == play(fired)
+
+
+def test_who_gets_an_alert_agrees_with_what_is_sent():
+    remember = {"r": 8 * HOUR, "s": 100 * MINUTE, "t": 80 * MINUTE}
+    seen = set()
+    for cfg, fired in map(_busy_day, range(10)):
+        sent = defaultdict(list)  # by receiver, which has one route, and group
+        fates = Side(cfg).notifier.play(fired, 2 * DAY, lambda n: sent[
+            n.integration.receiver, n.group.get("alertname")].append(
+                (n.at, [Firing(labels, 0, 0).key for labels in n.firing])))
+        for alert, fate in ((a, f) for a, routes in zip(fired, fates) for f in routes):
+            group = alert.labels["alertname"] if fate.receiver != "s" else None
+            got = None
+            for when, firing in sent[fate.receiver, group]:
+                if when < alert.start:  # does it still seem to fire, from the last time it did?
+                    known = alert.key in firing and when + remember[fate.receiver] >= alert.start
+                    got = alert.start if known else None
+                elif when < alert.resolved and alert.key in firing and got is None:
+                    got = when
+            assert fate.got == got, (alert, fate)
+            seen.add((got is not None, fate.held.reason if fate.held else None))
+    # everything that can happen to an alert is in there
+    assert seen == {(got, why) for got in (True, False)
+                    for why in (None, "inhibited", "muted", "inactive")}
+
+
+def test_an_alert_too_new_for_its_notification_is_not_lost():
+    s = side(receivers=RECEIVERS)
+    end = HOUR + 60
+    alerts = [Alert({"alertname": "Old"}, 0, end), Alert({"alertname": "New"}, end, end)]
+    got, sent = s.play(History(0, end, 60, alerts))
+    # its group is sent 4m30s after the end of the history, which counts no notification
+    assert [o.receivers for o in got] == [["default"], ["default"]]
+    assert sum(sent.values()) == 1
 
 
 def test_notifications_are_compared_by_receiver_and_integration():
@@ -507,9 +675,9 @@ def test_an_alert_still_firing_at_the_end_has_not_resolved():
     side = Side({"route": {"receiver": "a"}, "receivers": [
         {"name": "a", "webhook_configs": [{"url": "http://a"}]}]})
     alert = {"alertname": "A"}
-    assert side.notifications(History(0, HOUR, 60, [Alert(alert, 0, HOUR)])) == {
+    assert side.play(History(0, HOUR, 60, [Alert(alert, 0, HOUR)]))[1] == {
         ("a", "webhook"): 1}
-    assert side.notifications(History(0, HOUR, 60, [Alert(alert, 0, HOUR - 600)])) == {
+    assert side.play(History(0, HOUR, 60, [Alert(alert, 0, HOUR - 600)]))[1] == {
         ("a", "webhook"): 2}
 
 
@@ -548,27 +716,28 @@ inhibit_rules:
     target_matchers: [alertname="Slow"]
     equal: [team]
 """)
-    prometheus.fire("2026-12-20 03:00", alertname="NodeDown", team="db", severity="info")
+    prometheus.fire("2026-12-20 03:00", 20, alertname="NodeDown", team="db", severity="info")
     prometheus.fire("2026-12-20 03:05", alertname="Slow", team="db", severity="warning")
     code, doc = run_json(capsys, "--prometheus", prometheus.url, "--days", "7")
     assert code == 1
     assert doc["history"] == {"start": "2026-12-15T19:30:00Z", "end": "2026-12-22T19:30:00Z",
                               "step": 60, "first_alert": "2026-12-20T03:00:00Z"}
-    assert [doc[k] for k in ("alerts", "losing", "gaining", "unchanged")] == [2, 1, 0, 1]
+    assert [doc[k] for k in ("alerts", "losing", "later", "gaining", "sooner", "unchanged")] \
+        == [2, 1, 0, 0, 0, 1]
     missed = {"receiver": "db-slack", "reason": "inhibited", "inhibited_by": {
         "rule": "inhibit_rules[0]", "line": 16, "column": 5,
         "source": {"alertname": "NodeDown", "team": "db", "severity": "info"}}}
     assert doc["changes"] == [{
         "alertname": "Slow", "labels": {"team": "db", "severity": "warning"}, "count": 1,
-        "lost": [missed], "gained": [], "undelivered": True,
+        "lost": [missed], "gained": [], "later": [], "sooner": [], "undelivered": True,
         "example": {"labels": {"alertname": "Slow", "team": "db", "severity": "warning"},
                     "start": "2026-12-20T03:05:00Z", "end": "2026-12-20T03:15:00Z"},
         "old": {"receivers": ["db-slack"], "missed": []},
         "new": {"receivers": [], "missed": [missed]},
     }]
-    # Slow is in the second one under both: at once, or when NodeDown has resolved
+    # under the new config, only the one for NodeDown
     assert doc["notifications"] == [
-        {"receiver": "db-slack", "integration": "slack", "old": 2, "new": 2}]
+        {"receiver": "db-slack", "integration": "slack", "old": 2, "new": 1}]
 
 
 def test_cli_text_says_why(prometheus, files, capsys):
@@ -581,7 +750,7 @@ def test_cli_text_says_why(prometheus, files, capsys):
     files(new=muted)
     code, out, _ = run(capsys, "old.yml", "new.yml", "--prometheus", prometheus.url)
     assert code == 1
-    assert "    - db-slack  muted by weekends\n    nobody gets it when it fires\n" in out
+    assert "    - db-slack  muted by weekends\n    nobody gets it\n" in out
     assert "    at 2026-12-19 03:05 UTC\n" in out
     files(old=muted, new=OLD)
     code, out, _ = run(capsys, "old.yml", "new.yml", "--prometheus", prometheus.url)
@@ -590,13 +759,53 @@ def test_cli_text_says_why(prometheus, files, capsys):
     assert "    + db-slack  before: muted by weekends\n" in out
     files(new=OLD + "inhibit_rules:\n  - source_matchers: [alertname=\"Up\"]\n"
                     "    target_matchers: [alertname=\"Slow\"]\n", old=OLD)
-    prometheus.fire("2026-12-21 03:00", alertname="Up", x="[red]")
+    prometheus.fire("2026-12-21 03:00", 30, alertname="Up", x="[red]")
     _, out, _ = run(capsys, "old.yml", "new.yml", "--prometheus", prometheus.url)
     assert ("    - db-slack  inhibited by inhibit_rules[0] (new.yml:16:5) while alertname=Up, "
             "x=[red] fires\n") in out
     files(new=OLD.replace("receiver: db-slack\n", 'receiver: "null"\n') + "  - name: 'null'\n")
     _, out, _ = run(capsys, "old.yml", "new.yml", "--prometheus", prometheus.url)
-    assert "    - db-slack\n    nobody gets it when it fires  null has no integration\n" in out
+    assert "    - db-slack\n    nobody gets it  null: no integration\n" in out
+
+
+def test_cli_shows_alerts_that_come_later(prometheus, files, capsys):
+    muted = OLD.replace("team=\"db\"]\nreceivers", """team="db"]
+      mute_time_intervals: [weekends]
+time_intervals:
+  - name: weekends
+    time_intervals:
+      - weekdays: [saturday, sunday]
+receivers""")
+    assert muted != OLD
+    files(new=muted)
+    prometheus.fire("2026-12-18 23:00", 60 * 60, alertname="Slow", team="db", pod="0")  # Friday
+    prometheus.fire("2026-12-19 20:00", 40 * 60, alertname="Full", team="db", pod="1")
+    prometheus.fire("2026-12-20 20:00", 40 * 60, alertname="Full", team="db", pod="2")
+    code, out, _ = run(capsys, "old.yml", "new.yml", "--prometheus", prometheus.url)
+    assert code == 0  # it isn't lost
+    assert "Alerts that come later" in out and "lose a receiver ─" not in out
+    assert ("  Full  team=db  ·  2 alerts\n"
+            "    ~ db-slack  up to 1d 4h later: muted by weekends\n"
+            "    latest at 2026-12-20 20:00 UTC, pod=2\n") in out
+    assert "  0 lose a receiver  ·  2 come later  ·  0 only gain one  ·  1 unchanged\n" in out
+    code, doc = run_json(capsys, "--prometheus", prometheus.url)
+    assert code == 0 and [doc["later"], doc["unchanged"]] == [2, 1]
+    (shift,) = doc["changes"][0]["later"]
+    assert shift == {"receiver": "db-slack", "reason": "muted", "time_intervals": ["weekends"],
+                     "seconds": 28 * HOUR}
+
+    files(old=muted, new=OLD)
+    code, out, _ = run(capsys, "old.yml", "new.yml", "--prometheus", prometheus.url)
+    assert code == 0 and "Other changes" in out
+    assert "    ~ db-slack  up to 1d 4h sooner, before: muted by weekends\n" in out
+    assert "  0 only gain one  ·  2 come sooner  ·  1 unchanged\n" in out
+
+
+@pytest.mark.parametrize("seconds, text", [
+    (45, "45s"), (300, "5m"), (330, "5m 30s"), (3 * HOUR, "3h"), (3 * HOUR + 59, "3h"),
+    (2 * DAY + 5 * HOUR + 60, "2d 5h"), (DAY + 60, "1d")])
+def test_rough_durations(seconds, text):
+    assert _rough_duration(seconds) == text
 
 
 def test_cli_equal_configs_change_nothing(prometheus, files, capsys):

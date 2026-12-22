@@ -21,7 +21,8 @@ What this means for you:
   your Alertmanager would pick, in the same order.
 - `amlint route --firing` and `firing:` in tests mute an alert exactly when Alertmanager
   would.
-- `amlint replay` counts the notifications your Alertmanager would send for the same alerts.
+- `amlint replay` simulates the notifications your Alertmanager would send for the same alerts.
+  They decide who gets each alert, and they are what it counts.
   [What replay can't see](usage.md#replay-limits) still applies.
 - When `amlint check` reports an error that it marks as also caught by amtool (`amlint list`
   shows a ✓), Alertmanager refuses to load the config, and the other way round.

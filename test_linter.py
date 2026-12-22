@@ -2262,17 +2262,6 @@ def test_inhibitor_rejects_rules_it_cannot_simulate(rule, message):
         Inhibitor([rule])
 
 
-def test_only_alerts_that_can_inhibit_matter():
-    from amlint.routing import Inhibitor
-    inhibitor = Inhibitor([_NODE_DOWN, {"source_matchers": ['severity="critical"', 'env=""'],
-                                        "target_matchers": ['severity="warning"']}])
-    assert inhibitor.can_inhibit({"alertname": "NodeDown"})
-    assert inhibitor.can_inhibit({"severity": "critical"})
-    assert not inhibitor.can_inhibit({"severity": "critical", "env": "dev"})
-    assert not inhibitor.can_inhibit({"alertname": "DiskFull", "severity": "warning"})
-    assert not Inhibitor(None).can_inhibit({"alertname": "NodeDown"})
-
-
 def test_inhibition_keys_agree_with_inhibited_by():
     import itertools
 
