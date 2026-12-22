@@ -13,6 +13,7 @@ on:
       - amlint/goyaml.py
       - amlint/formats.py
       - amlint/explains.py
+      - amlint/timeintervals.py
       - tests/differential/**
       - scripts/fetch_alertmanager.py
       - scripts/differential.sh
@@ -25,6 +26,7 @@ on:
       - amlint/goyaml.py
       - amlint/formats.py
       - amlint/explains.py
+      - amlint/timeintervals.py
       - tests/differential/**
       - scripts/fetch_alertmanager.py
       - scripts/differential.sh
@@ -53,13 +55,14 @@ jobs:
       matrix:
         # The last two minor releases and the newest. sha256 of the linux-amd64 tarball,
         # from the release's sha256sums.txt; scripts/fetch_alertmanager.py checks both.
+        # alertmanager-release.yml fails weekly while a newer release is missing here.
         include:
-          - alertmanager: "0.32.2"
-            sha256: 842f30671734e9920327aa8308e19aea7bb79c2b9905e941d83236267f87b13d
           - alertmanager: "0.33.1"
             sha256: 93d802cba6a8d27239d747ce117df7648d326ab67394e32247540b030e9842ba
-          - alertmanager: "0.34.1"
-            sha256: 265b9d1e55ef0d5306a436018af6d2b686c2ce051f03d968f7464ecb1372a7e8
+          - alertmanager: "0.34.2"
+            sha256: 17ee14acd0f6ba6e25a436ff223d9c17ddd5cf484f543ad12f0932eaa89ba186
+          - alertmanager: "0.35.1"
+            sha256: 626bb9ae4486e14044705a6d6a0394f2ad8e3bf40df918f18f15b3d3775aa069
 
     steps:
       - uses: actions/checkout@v7
@@ -81,23 +84,3 @@ jobs:
           AMLINT_DIFF_EXAMPLES: ${{ github.event_name == 'schedule' && '1500' || inputs.examples || '300' }}
           AMLINT_DIFF_INHIBIT_EXAMPLES: ${{ github.event_name == 'schedule' && '150' || '40' }}
         run: scripts/differential.sh -v -p no:cacheprovider --hypothesis-show-statistics
-
-  newer-release:
-    name: Newer Alertmanager release?
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Compare the latest release with the matrix
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          latest=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
-            https://api.github.com/repos/prometheus/alertmanager/releases/latest \
-            | python3 -c 'import json, sys; print(json.load(sys.stdin)["tag_name"].lstrip("v"))')
-          if grep -q "alertmanager: \"$latest\"" .github/workflows/differential.yml; then
-            echo "Alertmanager $latest is in the matrix."
-          else
-            echo "::warning::Alertmanager $latest is out: add it to the differential matrix (and the README note)."
-          fi
