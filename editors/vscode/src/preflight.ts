@@ -15,7 +15,7 @@ export const MIN_VERSION = "0.6.0";
 export const DEFAULT_COMMAND = "amlint";
 
 /** How to install amlint. The tap is this repository, not homebrew-amlint, so it needs its
- * URL; Homebrew 7 trusts a formula from a third-party tap when it is named in full. */
+ * URL; Homebrew 6 and newer trust a formula from a third-party tap when it is named in full. */
 export const INSTALL = "brew tap danikdanik2013/amlint https://github.com/danikdanik2013/amlint " +
   "and brew install danikdanik2013/amlint/amlint, or pipx install amlint";
 
