@@ -6,20 +6,49 @@ people don't build the same thing.
 
 Last updated: 2026-12-22.
 
-## 0.9: scale and team policies
+## 0.9: proof on your real alerts
 
-- **Policies in `.amlint.yml`, no code.** For example: every `severity=critical` alert
-  reaches a PagerDuty receiver, every `group_by` includes `alertname`, no `repeat_interval`
-  over 12h. Checked with the same routing simulation as `amlint route`.
+See what a config change does to the alerts you really get, and what their notifications
+will look like.
+
+- **`amlint replay`, the main feature.** Run the alerts that really fired through a new
+  config before you merge it:
+  `amlint replay old.yml new.yml --prometheus http://prometheus:9090 --days 30`.
+  `amlint diff` shows which alerts *could* go somewhere else; replay shows which ones *would
+  have*, such as three critical alerts that no longer reach PagerDuty. The history comes from
+  the `ALERTS` series Prometheus already stores.
+    - Who gets what: receivers, inhibition and time intervals for each alert.
+    - How many notifications each receiver gets, with `group_by`, `group_wait`,
+      `group_interval` and `repeat_interval`.
+    - An export to a file, for CI that can't reach Prometheus.
+- **Slack previews.** See the message a template produces, in VS Code and the playground,
+  before it's sent. amlint checks templates today but doesn't run them, so this needs a Go
+  template evaluator.
 - **A running Alertmanager.** `amlint check --url http://alertmanager:9093` reads the loaded
   config through its API, and `amlint diff` shows drift between the repository and what
   actually runs.
+- **`amlint why`: "why didn't I get paged?"** For an alert in a running Alertmanager, it
+  shows the route it took and what held it back: an inhibition, a silence or a time interval.
+- **Policies in `.amlint.yml`, no code.** For example: every `severity=critical` alert
+  reaches a PagerDuty receiver, every `group_by` includes `alertname`, no `repeat_interval`
+  over 12h. Checked with the same routing simulation as `amlint route`.
 - **Matcher parsing modes and versions.** Mirror Alertmanager's `utf8-strict-mode` and
   `classic-mode` feature flags, and add `--alertmanager-version` for checks that depend on it.
-  Extend the differential tests to `group_by` and timings, which
-  [fidelity](docs/fidelity.md#not-covered-yet) lists as not covered yet.
 - **CI formats:** `--format gitlab` for GitLab Code Quality, and `amlint test --format junit`
   for test reports.
+
+**0.9 is ready to release when:**
+
+- Everything above works and is documented, with examples that are true for the CLI.
+- The differential tests compare grouping and timings with a real Alertmanager, which
+  [fidelity](docs/fidelity.md#not-covered-yet) lists as not covered yet, so replay's
+  notification counts can be trusted.
+- Slack previews give the same text as `amtool template render` for the same template and
+  alerts.
+- The docs say what replay can't see: `external_labels` and `alert_relabel_configs`, alerts
+  shorter than the query step, and past silences.
+- There are no new runtime dependencies, and Python 3.9 still works.
+- A VS Code extension with the preview is on the Marketplace and Open VSX.
 
 ## 1.0: a stable contract
 
