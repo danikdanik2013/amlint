@@ -426,15 +426,17 @@ def _integration(draw, kind: str, broken: bool = False) -> dict:
 
 
 # Time interval fields, valid and not (bad-time-interval): formats, ranges that end before
-# they start, out-of-range days, names that aren't weekdays, months or time zones.
+# they start (weekday ranges may, since Alertmanager 0.35), out-of-range days and months,
+# names that aren't weekdays, months or time zones.
 INTERVAL_TIMES = ("00:00", "06:00", "09:30", "17:00", "23:59", "24:00", "8:00", "24:01",
                   "12:60", "", "7", "07:5")
-INTERVAL_WEEKDAYS = ("monday", "Sunday", "monday:friday", "friday:monday", "saturday:sunday",
-                     "1", "mon", "MONDAY:wednesday", "monday:", "a:b:c")
+WRAPPED_WEEKDAYS = ("friday:monday", "saturday:sunday", "monday:sunday", "Saturday:FRIDAY")
+INTERVAL_WEEKDAYS = ("monday", "Sunday", "monday:friday", "sunday:saturday", "1", "mon",
+                     "MONDAY:wednesday", "monday:", "friday:mon", "a:b:c", *WRAPPED_WEEKDAYS)
 INTERVAL_DAYS = ("1", "31", "-1", "1:5", "-3:-1", "0", "32", "-32", "-1:5", "-1:-5", "5:1",
                  "28:-1", "1:31", "x", "-31:-28")
 INTERVAL_MONTHS = ("january", "1:3", "march:january", "13", "0", "december", "dec", "jan:12",
-                   "2:1", "February:April")
+                   "2:1", "February:April", "1:13", "-1:2", "13:1")
 INTERVAL_YEARS = ("2024", "2020:2030", "2030:2020", "-5", "x", "2024:")
 INTERVAL_LOCATIONS = ("UTC", "Local", "", "Europe/Berlin", "America/New_York", "Etc/GMT+3",
                       "Europe/Kiyv", "Mars/Olympus", "Europe/")
@@ -555,7 +557,9 @@ def validation_configs(draw) -> dict:
         cfg["route"] = root
     cfg["receivers"] = receivers
     cfg["inhibit_rules"] = [rule]
-    night = [{"times": [{"start_time": "00:00", "end_time": "06:00"}]}]
+    night: list = [{"times": [{"start_time": "00:00", "end_time": "06:00"}]}]
+    if draw(one_in(8)):  # valid since Alertmanager 0.35
+        night[0]["weekdays"] = [draw(pick(WRAPPED_WEEKDAYS))]
     if "time-interval" in mistakes:
         night = draw(interval_entries())
     cfg["time_intervals"] = [{"name": "night", "time_intervals": night}]

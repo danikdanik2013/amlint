@@ -189,8 +189,8 @@ example `team=db, severity=critical: pagerduty-db → slack-db`.
 
 amlint simulates routing and inhibition in Python. To prove it behaves like the real
 thing, a [CI job](https://danikdanik2013.github.io/amlint/fidelity/) generates thousands of
-configs and alerts and runs them through `amtool` and a running Alertmanager, **v0.32.2,
-v0.33.1 and v0.34.1**. It checks that both give the same receivers, the same inhibitions
+configs and alerts and runs them through `amtool` and a running Alertmanager, **v0.33.1,
+v0.34.2 and v0.35.1**. It checks that both give the same receivers, the same inhibitions
 and reject the same configs. The few known differences are listed on that page.
 
 ## Use it in CI

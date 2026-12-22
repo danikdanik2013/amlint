@@ -27,9 +27,25 @@ def find_binary(name: str) -> Optional[str]:
     return os.environ.get(name.upper()) or shutil.which(name)
 
 
+# Seconds to wait before starting a binary again that a signal killed. macOS now and then
+# kills the release binaries as they start, for some seconds ("Taskgated Invalid
+# Signature"), which says nothing about a config.
+RESTARTS = (0.25, 0.5, 1, 2, 4)
+
+
+def _run(args: Sequence[str]) -> "subprocess.CompletedProcess[str]":
+    for wait in (*RESTARTS, None):
+        proc = subprocess.run(args, capture_output=True, text=True)
+        if proc.returncode >= 0:
+            return proc
+        if wait:
+            time.sleep(wait)
+    raise RuntimeError(f"signal {-proc.returncode} keeps killing {args[0]}")
+
+
 @lru_cache(maxsize=None)
 def binary_version(path: str) -> str:
-    out = subprocess.run([path, "--version"], capture_output=True, text=True).stdout
+    out = _run([path, "--version"]).stdout
     # "amtool, version 0.34.1 (branch: HEAD, revision: ...)"
     return out.split("version", 1)[1].split()[0] if "version" in out else "unknown"
 
@@ -106,9 +122,7 @@ class Amtool:
 
     def check_config(self, config_path: str) -> Tuple[bool, str]:
         """(accepted, output) of `amtool check-config`."""
-        proc = subprocess.run(
-            [self.path, "check-config", config_path], capture_output=True, text=True,
-        )
+        proc = _run([self.path, "check-config", config_path])
         return proc.returncode == 0, (proc.stdout + proc.stderr).strip()
 
     def routes_test_args(self, config_path: str, labels: Labels) -> List[str]:
@@ -117,9 +131,7 @@ class Amtool:
 
     def receivers(self, config_path: str, labels: Labels) -> List[str]:
         """Receivers `amtool config routes test` prints for an alert, in order."""
-        proc = subprocess.run(
-            self.routes_test_args(config_path, labels), capture_output=True, text=True,
-        )
+        proc = _run(self.routes_test_args(config_path, labels))
         if proc.returncode != 0:
             raise AmtoolError(proc.stderr.strip() or proc.stdout.strip())
         # amtool logs matcher parser warnings ("time=... level=WARN ...") to stdout too
@@ -146,22 +158,25 @@ class Alertmanager:
         self._dir = tempfile.mkdtemp(prefix="amlint-am-")
         self.url = f"http://127.0.0.1:{_free_port()}"
         self._log = open(os.path.join(self._dir, "log"), "w+")
-        self._proc = subprocess.Popen(
-            [path, f"--config.file={config_path}", f"--storage.path={self._dir}",
-             f"--web.listen-address={self.url[len('http://'):]}",
-             "--cluster.listen-address=", "--log.level=warn"],
-            stdout=self._log, stderr=subprocess.STDOUT,
-        )
-        deadline = time.monotonic() + 15
+        args = [path, f"--config.file={config_path}", f"--storage.path={self._dir}",
+                f"--web.listen-address={self.url[len('http://'):]}",
+                "--cluster.listen-address=", "--log.level=warn"]
+        self._proc = subprocess.Popen(args, stdout=self._log, stderr=subprocess.STDOUT)
+        restarts, deadline = list(RESTARTS), time.monotonic() + 15
         while True:
             try:
                 if self._request("GET", "/-/ready") is not None:
                     return
             except (urllib.error.URLError, ConnectionError):
                 pass
-            if self._proc.poll() is not None or time.monotonic() > deadline:
+            if (self._proc.poll() or 0) < 0 and restarts:
+                time.sleep(restarts.pop(0))
+                self._proc = subprocess.Popen(args, stdout=self._log, stderr=subprocess.STDOUT)
+                deadline = time.monotonic() + 15
+            elif self._proc.poll() is not None or time.monotonic() > deadline:
+                code, log = self._proc.poll(), self.log()  # close() closes the log
                 self.close()
-                raise RuntimeError(f"alertmanager did not start:\n{self.log()}")
+                raise RuntimeError(f"alertmanager did not start (exit code {code}):\n{log}")
             time.sleep(0.05)
 
     def _request(self, method: str, path: str, body=None):

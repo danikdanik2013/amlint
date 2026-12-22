@@ -1139,15 +1139,17 @@ receivers:
                    " name.",
         "why": (
             "Alertmanager refuses to load the config, and amtool check-config rejects it too. "
-            "Times are HH:MM from 00:00 to 24:00 and start before they end; weekdays are names "
-            "(monday:friday, not friday:monday); days of the month are 1 to 31 or -1 to -31; "
-            "location is an IANA time zone such as Europe/Berlin."
+            "Times are HH:MM from 00:00 to 24:00 and start before they end; weekdays are full "
+            "names (monday:friday, not mon:fri); days of the month are 1 to 31 or -1 to -31; "
+            "months are names or 1 to 12; location is an IANA time zone such as Europe/Berlin. "
+            "Only weekday ranges may wrap around: friday:monday works in Alertmanager 0.35 and "
+            "later. Older ones, Grafana and the Prometheus operator refuse it."
         ),
         "bad": """\
 time_intervals:
   - name: office-hours
     time_intervals:
-      - weekdays: ['friday:monday']           # ranges can't wrap around
+      - weekdays: ['mon:fri']                   # not weekday names
         times: [{start_time: '17:00', end_time: '09:00'}]
         location: Europe/Kiyv                   # not a time zone""",
         "good": """\

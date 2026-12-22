@@ -14,11 +14,12 @@ The data a field runs on is the notification: `.Status`, `.Receiver`, `.CommonLa
 Inside `{{ range .Alerts }}`, the dot is one alert: `.Labels`, `.Annotations`,
 `.StartsAt`, `.EndsAt`, `.GeneratorURL`, `.Fingerprint`. `$` is always the notification.
 
-amlint parses templates the way Alertmanager does, with the functions Alertmanager 0.34
-defines. Template files are read next to the config file (relative `templates:` paths), or
-from the Secret, Helm `templateFiles` or Mimir `template_files` they ship in. When some file
-can't be read (an absolute path into the Alertmanager container), the templates the fields
-call aren't looked up.
+amlint parses templates the way Alertmanager does, with the functions Alertmanager 0.35
+defines. An older Alertmanager has fewer, such as no `addDuration` before 0.35, and refuses
+a template file that uses one; amlint doesn't report that. Template files are read next to
+the config file (relative `templates:` paths), or from the Secret, Helm `templateFiles` or
+Mimir `template_files` they ship in. When some file can't be read (an absolute path into the
+Alertmanager container), the templates the fields call aren't looked up.
 
 ---
 
@@ -42,7 +43,7 @@ defined`.
 **How to fix:** Fix the line amlint points at. The functions are Go's (`printf`, `len`,
 `index`, `eq`, ...) and Alertmanager's (`toUpper`, `toLower`, `title`, `join`, `match`,
 `reReplaceAll`, `safeHtml`, `stringSlice`, `trimSpace`, and in newer versions `date`, `tz`,
-`since`, `humanizeDuration`, `toJson`, `list`, `dict`, ...).
+`since`, `humanizeDuration`, `toJson`, `list`, `dict`, `addDuration`, ...).
 
 ```text title="templates/slack.tmpl (fixed)"
 {{ define "slack.title" }}

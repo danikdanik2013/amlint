@@ -1,9 +1,10 @@
-"""Alertmanager time intervals: read and validated the way timeinterval.go does it, and
-evaluated day by day to tell when an interval is active.
+"""Alertmanager time intervals: read and validated the way timeinterval.go does it in
+Alertmanager 0.35, and evaluated day by day to tell when an interval is active.
 
 An interval is a list of entries; it is active when any entry is. An entry is active when
 each field it sets matches (an entry with no fields always is). Fields are lists of
-ranges; an explicit empty list matches nothing.
+ranges; an explicit empty list matches nothing. Only a weekday range may wrap around:
+friday:monday is Friday to Monday.
 """
 
 import calendar
@@ -34,10 +35,41 @@ class Entry(NamedTuple):
     location: Optional[str]
 
 
+class Reader(NamedTuple):
+    """Who reads a time interval, where that differs from Alertmanager 0.35."""
+    refuses: str        # what happens to an interval it can't read, for messages
+    wrapped_week: bool  # reads weekdays: ['friday:monday'], as Alertmanager 0.35 does (#5579)
+    any_month: bool     # reads month numbers outside 1 to 12, as it did until 0.35 (#5626)
+
+
+ALERTMANAGER = Reader("Alertmanager refuses to load this config", True, False)
+# Grafana's fork of Alertmanager 0.27 (timeinterval.go in grafana/prometheus-alertmanager)
+GRAFANA = Reader("Grafana refuses to load this config", False, True)
+# The Prometheus operator checks an AlertmanagerConfig's intervals itself (validation.go in
+# pkg/apis/monitoring) before Alertmanager sees them.
+OPERATOR = Reader("The Prometheus operator rejects this AlertmanagerConfig", False, False)
+
+
+class Interval(dict):
+    """A time interval of a config, with a `reader` other than Alertmanager."""
+    reader = ALERTMANAGER
+
+
+def read_by(reader: Reader, interval: dict) -> Interval:
+    out = Interval(interval)
+    out.reader = reader
+    return out
+
+
+def reader_of(interval: dict) -> Reader:
+    return getattr(interval, "reader", ALERTMANAGER)
+
+
 class IntervalError(ValueError):
-    def __init__(self, message: str, where: str) -> None:
+    def __init__(self, message: str, where: str, since: Optional[str] = None) -> None:
         super().__init__(message)
         self.where = where  # path below the entry, such as "times[0]"
+        self.since = since  # the first Alertmanager that refuses it, when older ones don't
 
 
 def _text(value) -> Optional[str]:
@@ -103,7 +135,7 @@ def _list(entry: dict, key: str, parse) -> Optional[List[Range]]:
         try:
             out.append(parse(item))
         except ValueError as e:
-            raise IntervalError(str(e), f"{key}[{i}]") from None
+            raise IntervalError(str(e), f"{key}[{i}]", getattr(e, "since", None)) from None
     return out
 
 
@@ -119,10 +151,10 @@ def _times(item) -> Range:
     return begin, finish
 
 
-def _weekdays(item) -> Range:
-    text = _text(item) or ""
-    begin, end = _range(text, _weekday)
-    if begin > end:
+def _weekdays(item, reader: Reader) -> Range:
+    """Begins after it ends when it wraps around the end of the week (friday:monday)."""
+    begin, end = _range(_text(item) or "", _weekday)
+    if begin > end and not reader.wrapped_week:
         raise ValueError("start day cannot be before end day")
     return begin, end
 
@@ -141,8 +173,11 @@ def _days(item) -> Range:
     return begin, end
 
 
-def _months(item) -> Range:
+def _months(item, reader: Reader) -> Range:
     begin, end = _range(_text(item) or "", _month)
+    for month in (begin, end):
+        if not 1 <= month <= 12 and not reader.any_month:
+            raise IntervalError(f"{month} is not a valid month: out of range", "", "0.35")
     if begin > end:
         names = {v: k for k, v in MONTHS.items()}
         raise ValueError(f"end month {names.get(end, '')} is before start month "
@@ -157,17 +192,17 @@ def _years(item) -> Range:
     return begin, end
 
 
-def parse_entry(entry) -> Entry:
-    """One entry of an interval's time_intervals: list; IntervalError if Alertmanager
-    rejects it. Locations are not checked here (see location_problem)."""
+def parse_entry(entry, reader: Reader = ALERTMANAGER) -> Entry:
+    """One entry of an interval's time_intervals: list; IntervalError if `reader` rejects
+    it. Locations are not checked here (see location_problem)."""
     if not isinstance(entry, dict):
         raise IntervalError("an entry must be a mapping", "")
     location = entry.get("location")
     return Entry(
         times=_list(entry, "times", _times),
-        weekdays=_list(entry, "weekdays", _weekdays),
+        weekdays=_list(entry, "weekdays", lambda item: _weekdays(item, reader)),
         days_of_month=_list(entry, "days_of_month", _days),
-        months=_list(entry, "months", _months),
+        months=_list(entry, "months", lambda item: _months(item, reader)),
         years=_list(entry, "years", _years),
         location=None if location is None else _text(location),
     )
@@ -199,6 +234,13 @@ def _in(ranges: List[Range], value: int) -> bool:
     return any(begin <= value <= end for begin, end in ranges)
 
 
+def _on_weekday(ranges: List[Range], day: int) -> bool:
+    """`day` is Go's Weekday: Sunday is 0. A range that begins after it ends wraps around
+    the end of the week."""
+    return any(begin <= day <= end if begin <= end else day >= begin or day <= end
+               for begin, end in ranges)
+
+
 def _day_matches(e: Entry, day: datetime.date) -> bool:
     if e.days_of_month is not None:
         size = calendar.monthrange(day.year, day.month)[1]
@@ -216,8 +258,7 @@ def _day_matches(e: Entry, day: datetime.date) -> bool:
             return False
     if e.months is not None and not _in(e.months, day.month):
         return False
-    # Go's Weekday: Sunday is 0
-    if e.weekdays is not None and not _in(e.weekdays, (day.weekday() + 1) % 7):
+    if e.weekdays is not None and not _on_weekday(e.weekdays, (day.weekday() + 1) % 7):
         return False
     if e.years is not None and not _in(e.years, day.year):
         return False
@@ -297,7 +338,8 @@ def _minus(ranges: List[Range], cut: List[Range]) -> bool:
 def always_active(entries: List[Entry]) -> bool:
     """Whether an interval is active at every minute, wherever it is evaluated."""
     for e in entries:
-        if all(getattr(e, f) is None for f in ("weekdays", "days_of_month", "months", "years")) \
+        if all(getattr(e, f) is None for f in ("days_of_month", "months", "years")) \
+                and (e.weekdays is None or all(_on_weekday(e.weekdays, d) for d in range(7))) \
                 and (e.times is None or union(e.times) == [(0, DAY)]):
             return True
     return False

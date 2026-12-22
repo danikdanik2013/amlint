@@ -197,8 +197,9 @@ time_intervals:
 **What goes wrong:** A time interval has something Alertmanager can't read:
 
 - a time that isn't `HH:MM` between `00:00` and `24:00`, or that doesn't start before it ends;
-- a weekday that isn't a name, or a range such as `friday:monday` (ranges can't wrap around);
+- a weekday that isn't a full name, such as `mon`;
 - a day of the month that is `0` or beyond `±31`, or a range that is always backwards;
+- a month number outside `1` to `12` (Alertmanager 0.34 and older still load it);
 - a month or year range that ends before it starts;
 - a `location` that isn't in the time zone database, such as `Europe/Kiyv`;
 - a missing name, or a name used twice across `time_intervals:` and `mute_time_intervals:`.
@@ -207,16 +208,16 @@ time_intervals:
 time_intervals:
   - name: office-hours
     time_intervals:
-      - weekdays: ['friday:monday']           # ranges can't wrap around
+      - weekdays: ['mon:fri']                   # not weekday names
         times: [{start_time: '17:00', end_time: '09:00'}]
         location: Europe/Kiyv                   # not a time zone
 ```
 
 **What Alertmanager does:** Refuses to load the config, for example with
-`start day cannot be before end day` or `unknown time zone Europe/Kiyv`.
+`mon is not a valid weekday` or `unknown time zone Europe/Kiyv`.
 
-**How to fix:** Write each range from start to end. For a range across midnight or the
-weekend, use two entries. amlint suggests the closest time zone name.
+**How to fix:** Write each range from start to end. For a range across midnight or the new
+year, use two entries. amlint suggests the closest time zone name.
 
 ```yaml title="Fixed"
 time_intervals:
@@ -226,6 +227,13 @@ time_intervals:
         times: [{start_time: '09:00', end_time: '17:00'}]
         location: Europe/Kyiv
 ```
+
+**Weekday ranges can wrap around.** `weekdays: ['friday:monday']` is Friday to Monday in
+Alertmanager 0.35 and later, and amlint accepts it. Older ones refuse to load it with `start
+day cannot be before end day`, and amlint doesn't warn you. If you run one, or a Mimir or
+Cortex built on one, write `['friday:saturday', 'sunday:monday']`. Grafana and the
+Prometheus operator (in an AlertmanagerConfig resource) refuse it too, and there amlint
+reports it.
 
 amlint checks the location against the time zone database of the machine it runs on.
 Alertmanager uses the one on its own host, which may be older.

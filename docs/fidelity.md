@@ -7,7 +7,8 @@ that the simulation matches the real Alertmanager, and lists the few places wher
 
 !!! success "The promise"
     On generated configs and alerts, amlint gives **the same receivers, the same inhibitions
-    and the same rejected configs** as **Alertmanager 0.32.2, 0.33.1 and 0.34.1**.
+    and the same rejected configs** as **Alertmanager 0.33.1, 0.34.2 and 0.35.1**. Where they
+    differ from each other, amlint follows the newest.
 
     Each pull request that changes the simulation is checked on 300 routing configs (with
     several alerts each), 300 configs for config errors and 40 inhibition scenarios, against
@@ -39,9 +40,10 @@ independent routing check against the server itself.
 
 How the job runs (`.github/workflows/differential.yml`):
 
-- **Versions:** the last two minor releases and the newest, 0.32.2, 0.33.1 and 0.34.1. It
+- **Versions:** the last two minor releases and the newest, 0.33.1, 0.34.2 and 0.35.1. It
   downloads the official release tarballs and checks their sha256 against values pinned in
-  the workflow. A weekly job warns when a newer Alertmanager release is out.
+  the workflow. Another workflow (`alertmanager-release.yml`) fails every week while a newer
+  Alertmanager release isn't tested.
 - **When:** on pull requests and pushes to `main` that change the simulation, the checks,
   how configs are read, or the tests, and weekly.
 - **Cases:** [Hypothesis](https://hypothesis.readthedocs.io), a property-based testing
@@ -81,11 +83,21 @@ Each of these is deliberate, depends on how Alertmanager was built, or is an Ale
 bug. The tests recognize each one narrowly and count it in their statistics, so none is
 skipped silently.
 
+- **Time intervals and templates before Alertmanager 0.35.** amlint follows 0.35.1, so on an
+  older Alertmanager:
+    - weekday ranges that wrap around the end of the week, such as `friday:monday` (#5579),
+      and template files that call `addDuration` (#5550) stop the config from loading, and
+      amlint doesn't say so
+    - month numbers outside 1 to 12 (#5626) load, and amlint reports `bad-time-interval`
+
+    This also goes for Mimir and Cortex, which build on an Alertmanager release of their own
+    choice. Grafana's fork and the Prometheus operator still refuse wrapped ranges, so
+    amlint reports them in Grafana's files and in AlertmanagerConfig resources.
 - **Inhibition before Alertmanager 0.34.1.** Older releases keep one source alert per
   inhibit rule and `equal:` value. If that alert matches both sides of the rule, they miss
   the inhibition, even when another firing alert would inhibit. So the result depends on
   the order the alerts arrived. 0.34.1 fixed this (#5449, #5542, #5559), and amlint follows
-  0.34.1. If you run 0.32 or 0.33, Alertmanager may not mute an alert that amlint says is
+  it. If you run 0.34.0 or older, Alertmanager may not mute an alert that amlint says is
   muted, but only when another firing alert matches both sides of the rule.
 - **Regexes amlint declines.** Python can't evaluate Unicode classes (`\pL`, `\p{Greek}`) or
   negated POSIX classes (`[[:^alpha:]]`) the way Go does. For these, `amlint route` and
@@ -95,7 +107,7 @@ skipped silently.
   know, such as `\p{Foo}`, but Alertmanager rejects it ("invalid character class range").
   Which names are valid depends on the Go version Alertmanager was built with: Go 1.25 added
   aliases such as `\p{Letter}` and made names case-insensitive. So `\p{greek}` works in
-  Alertmanager 0.32 to 0.34 (built with Go 1.26), but not in builds with older Go.
+  Alertmanager 0.32 to 0.35 (built with Go 1.26 or 1.27), but not in builds with older Go.
 - **Configs Alertmanager won't load.** `amlint route` and `amlint test` still simulate a
   config with errors that `amlint check` reports, such as an undefined receiver or a root
   route without a receiver. `amlint diff` relies on this to compare a new file against an

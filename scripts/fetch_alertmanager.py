@@ -3,8 +3,8 @@
 Download an official Alertmanager release for the differential tests and print the
 directory that holds its `alertmanager` and `amtool` binaries.
 
-    python scripts/fetch_alertmanager.py 0.34.1
-    python scripts/fetch_alertmanager.py 0.34.1 --sha256 <hex>   # pin the tarball's hash
+    python scripts/fetch_alertmanager.py 0.35.1
+    python scripts/fetch_alertmanager.py 0.35.1 --sha256 <hex>   # pin the tarball's hash
 
 The tarball comes from github.com/prometheus/alertmanager/releases and must match the
 release's sha256sums.txt and, with --sha256, the pinned hash too (CI pins its matrix).
@@ -88,7 +88,7 @@ def fetch(version: str, sha256: str = "", dest: str = "") -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.strip().splitlines()[0])
-    parser.add_argument("version", help="Alertmanager version, e.g. 0.34.1")
+    parser.add_argument("version", help="Alertmanager version, e.g. 0.35.1")
     parser.add_argument("--sha256", default="", help="expected sha256 of the tarball")
     parser.add_argument("--dest", default="", help="directory for the binaries")
     args = parser.parse_args()

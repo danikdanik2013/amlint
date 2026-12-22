@@ -39,6 +39,7 @@ from .linter import (
     route_cycle,
 )
 from .source import Position, SourceMap, Suppressions, _mapping_pairs, parse_suppressions
+from .timeintervals import OPERATOR, read_by
 
 FORMATS = ("alertmanager", "secret", "helm", "mimir", "alertmanagerconfig", "grafana")
 MATCHER_STRATEGIES = ("OnNamespace", "OnNamespaceExceptForAlertmanagerNamespace", "None")
@@ -892,10 +893,10 @@ class _CR:
         return out
 
     def time_interval(self, node: dict) -> dict:
-        """convertMuteTimeInterval: the name is namespaced."""
+        """convertMuteTimeInterval: the name is namespaced. The operator validates it."""
         out = {"name": self.namespaced(node.get("name"))}
         out.update((_snake(k), self.value(v)) for k, v in node.items() if k != "name")
-        return out
+        return read_by(OPERATOR, out)
 
 
 def _strategy(docs: List[_Doc], base: Optional[_Doc], override: Optional[str],

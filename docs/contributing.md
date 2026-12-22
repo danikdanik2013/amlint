@@ -120,7 +120,7 @@ compare it with the real Alertmanager on generated configs. The
 scripts/differential.sh
 ```
 
-The script downloads an Alertmanager release (0.34.1 by default) into
+The script downloads an Alertmanager release (0.35.1 by default) into
 `.cache/alertmanager/` and checks the tarball's sha256 against the release's
 `sha256sums.txt`. Then it runs `tests/differential/` with that release's `amtool` and
 `alertmanager` first on `PATH`. Extra arguments go to pytest.
@@ -135,14 +135,14 @@ Settings, as environment variables:
 
 | Variable | Default | What it sets |
 |---|---|---|
-| `AM_VERSION` | `0.34.1` | the Alertmanager release |
+| `AM_VERSION` | `0.35.1` | the Alertmanager release |
 | `AM_SHA256` | none | the tarball's sha256, checked as well (CI pins it) |
 | `AMLINT_DIFF_SEED` | `0` | the Hypothesis seed: the same seed generates the same cases |
 | `AMLINT_DIFF_EXAMPLES` | `300` | generated configs per routing and validation test |
 | `AMLINT_DIFF_INHIBIT_EXAMPLES` | `40` | inhibition scenarios, each on its own `alertmanager` |
 
 ```bash
-AM_VERSION=0.32.2 scripts/differential.sh                                  # another release
+AM_VERSION=0.33.1 scripts/differential.sh                                  # another release
 AMLINT_DIFF_SEED=7 AMLINT_DIFF_EXAMPLES=2000 scripts/differential.sh -x   # explore more
 ```
 
@@ -154,11 +154,14 @@ AMLINT_DIFF_SEED=7 AMLINT_DIFF_EXAMPLES=2000 scripts/differential.sh -x   # expl
 
 **In CI**, `.github/workflows/differential.yml` runs them against the last two minor
 Alertmanager releases and the newest, on pull requests and pushes to `main` that touch
-`amlint/routing.py`, `linter.py`, `goyaml.py`, `formats.py`, `explains.py` or the
-differential tests. It also runs weekly with a fresh seed and more examples, and you can
-start it by hand with a seed of your choice. When the weekly run warns that a newer
-Alertmanager is out, add it to the workflow's matrix with its sha256, and update the
-versions on the fidelity page and in the README.
+`amlint/routing.py`, `linter.py`, `goyaml.py`, `formats.py`, `explains.py`,
+`timeintervals.py` or the differential tests. It also runs weekly with a fresh seed and more
+examples, and you can start it by hand with a seed of your choice.
+
+When a newer Alertmanager is out, `.github/workflows/alertmanager-release.yml` fails every
+week until it is tested. Read its release notes for what amlint should follow, add it to the
+matrix in `differential.yml` with its sha256, and update the versions on the fidelity page
+and in the README.
 
 **When a test fails**, the mismatch is one of two things:
 

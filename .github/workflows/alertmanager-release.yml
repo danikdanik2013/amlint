@@ -1,0 +1,35 @@
+name: Newer Alertmanager release
+
+# Fails while the newest Alertmanager release isn't in the matrix of differential.yml, so
+# GitHub emails about it every week until amlint is tested against it. A workflow of its own:
+# the "Verified against Alertmanager" badge shows only the result of the tests.
+
+on:
+  schedule:
+    - cron: "53 4 * * 1"  # weekly
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  newer-release:
+    name: Is the newest Alertmanager tested?
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Compare the latest release with the matrix
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          latest=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+            https://api.github.com/repos/prometheus/alertmanager/releases/latest \
+            | python3 -c 'import json, sys; print(json.load(sys.stdin)["tag_name"].lstrip("v"))')
+          if grep -qF "alertmanager: \"$latest\"" .github/workflows/differential.yml; then
+            echo "Alertmanager $latest is in the matrix."
+          else
+            echo "::error file=.github/workflows/differential.yml::Alertmanager $latest is out, and amlint isn't tested against it. Read its release notes, add it to the matrix with its sha256, and update the versions in docs/fidelity.md and README.md."
+            exit 1
+          fi

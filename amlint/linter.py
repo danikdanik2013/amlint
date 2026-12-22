@@ -1952,7 +1952,7 @@ def check_plaintext_secrets(cfg: dict) -> List[Finding]:
 def _time_intervals(cfg: dict) -> Dict[str, Tuple[str, Optional[list]]]:
     """name -> (path of the definition, its parsed entries or None if Alertmanager rejects
     them), for each uniquely named interval in either top-level list."""
-    from .timeintervals import IntervalError, location_problem, parse_entry
+    from .timeintervals import IntervalError, location_problem, parse_entry, reader_of
     out: Dict[str, Tuple[str, Optional[list]]] = {}
     seen: Set[str] = set()
     for key in ("mute_time_intervals", "time_intervals"):
@@ -1967,7 +1967,7 @@ def _time_intervals(cfg: dict) -> Dict[str, Tuple[str, Optional[list]]]:
             items = ti.get("time_intervals")
             for item in items if isinstance(items, list) else []:
                 try:
-                    entry = parse_entry(item)
+                    entry = parse_entry(item, reader_of(ti))
                 except IntervalError:
                     entries = None
                     break
@@ -1999,14 +1999,23 @@ def _interval_users(cfg: dict) -> List[Tuple[str, List[str], List[str]]]:
 def check_bad_time_intervals(cfg: dict) -> List[Finding]:
     """What timeinterval.go and config.go reject at load time: a missing or repeated name,
     times, weekdays, days of the month, months and years it can't read or that end before
-    they start, and a location that isn't in the time zone database."""
-    from .timeintervals import IntervalError, location_problem, parse_entry
+    they start (weekdays may wrap around), and a location that isn't in the time zone
+    database. Grafana and the Prometheus operator read their own a little differently."""
+    from .timeintervals import (
+        ALERTMANAGER,
+        IntervalError,
+        location_problem,
+        parse_entry,
+        reader_of,
+    )
     out: List[Finding] = []
     seen: Set[str] = set()
 
-    def report(where: str, what: str) -> None:
-        out.append(Finding(ERROR, "bad-time-interval",
-                           f"{what}. Alertmanager refuses to load this config.", where))
+    def report(ti: dict, where: str, what: str, since: Optional[str] = None) -> None:
+        reader = reader_of(ti)
+        refuses = (f"Alertmanager {since} and later refuse to load this config"
+                   if since and reader is ALERTMANAGER else reader.refuses)
+        out.append(Finding(ERROR, "bad-time-interval", f"{what}. {refuses}.", where))
 
     for key in ("mute_time_intervals", "time_intervals"):
         kind = "mute time interval" if key == "mute_time_intervals" else "time interval"
@@ -2014,24 +2023,24 @@ def check_bad_time_intervals(cfg: dict) -> List[Finding]:
             where = f"{key}[{i}]"
             name = _scalar(ti.get("name"))
             if not name:
-                report(where, f"A {kind} has no name")
+                report(ti, where, f"A {kind} has no name")
                 continue
             if name in seen:
-                report(where, f"{kind.capitalize()} '{name}' is not unique: another one in "
-                              f"time_intervals: or mute_time_intervals: has the same name")
+                report(ti, where, f"{kind.capitalize()} '{name}' is not unique: another one in "
+                                  f"time_intervals: or mute_time_intervals: has the same name")
             seen.add(name)
             items = ti.get("time_intervals")
             if items is not None and not isinstance(items, list):
-                report(f"{where}.time_intervals", f"Time interval '{name}': time_intervals "
-                                                  f"must be a list")
+                report(ti, f"{where}.time_intervals", f"Time interval '{name}': time_intervals "
+                                                      f"must be a list")
                 continue
             for j, item in enumerate(items or []):
                 at = f"{where}.time_intervals[{j}]"
                 try:
-                    entry = parse_entry(item)
+                    entry = parse_entry(item, reader_of(ti))
                 except IntervalError as e:
-                    report(f"{at}.{e.where}" if e.where else at,
-                           f"Time interval '{name}': {e}")
+                    report(ti, f"{at}.{e.where}" if e.where else at,
+                           f"Time interval '{name}': {e}", e.since)
                     continue
                 problem = location_problem(entry.location) if entry.location else None
                 if problem:
@@ -2040,7 +2049,7 @@ def check_bad_time_intervals(cfg: dict) -> List[Finding]:
                     from .timeintervals import _ZONES
                     hint = difflib.get_close_matches(entry.location, sorted(_ZONES or ()), n=1)
                     did = f" (did you mean '{hint[0]}'?)" if hint else ""
-                    report(f"{at}.location",
+                    report(ti, f"{at}.location",
                            f"Time interval '{name}': location '{entry.location}' is not in the "
                            f"time zone database{did}: {problem}")
     return out
