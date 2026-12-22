@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.8.6] - 2026-12-22
+
 ### Changed
 - amlint follows Alertmanager 0.35 (tested against 0.33.1, 0.34.2 and 0.35.1). An older
   Alertmanager still refuses the two things accepted below, and amlint doesn't warn about
