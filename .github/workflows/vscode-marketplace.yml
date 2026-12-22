@@ -1,0 +1,41 @@
+name: Publish VS Code extension to the Marketplace
+
+# The Visual Studio Marketplace is the extension registry of VS Code. This runs only when a
+# maintainer starts it by hand (Actions → this workflow → Run workflow). No token is stored:
+# the Marketplace trusts this file through a policy of the `dpyly` publisher, so renaming it
+# or the environment breaks publishing. See editors/vscode/PUBLISHING.md.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write  # required for trusted publishing
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: marketplace
+    defaults:
+      run:
+        working-directory: editors/vscode
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: editors/vscode/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Test
+        run: npm test
+
+      - name: Type-check, bundle and package
+        run: npm run package
+
+      - name: Publish to the Marketplace
+        run: npx vsce publish --oidc --packagePath amlint-*.vsix
