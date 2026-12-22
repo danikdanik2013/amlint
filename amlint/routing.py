@@ -368,12 +368,6 @@ class Inhibitor:
                 _string_list(equal),
             ))
 
-    def can_inhibit(self, labels: Mapping[str, object]) -> bool:
-        """Whether a firing alert with these labels is a source of any rule. The others never
-        inhibit anything, so inhibited_by gives the same answer without them."""
-        alert = _labels(labels)
-        return any(_matches(rule.source, alert) for rule in self._rules)
-
     def source_keys(self, labels: Mapping[str, object]) -> List[tuple]:
         """What a firing alert with these labels inhibits: every alert that has one of these
         keys among its target_keys. Gives the same answer as inhibited_by, for looking up the

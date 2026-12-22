@@ -17,7 +17,8 @@ will look like.
   `amlint diff` shows which alerts *could* go somewhere else; replay shows which ones *would
   have*, such as three critical alerts that no longer reach PagerDuty. The history comes from
   the `ALERTS` series Prometheus already stores.
-    - Who gets what: receivers, inhibition and time intervals for each alert.
+    - Who gets what, and when: receivers, inhibition and time intervals for each alert, until
+      it resolves.
     - How many notifications each receiver gets, with `group_by`, `group_wait`,
       `group_interval` and `repeat_interval`.
     - An export to a file, for CI that can't reach Prometheus.

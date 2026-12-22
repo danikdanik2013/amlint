@@ -25,7 +25,7 @@ newer syntax or add dependencies casually.
 | `amlint/lsp.py` | `amlint lsp`: the language server (diagnostics, hover on routes, quick fixes), standard library only |
 | `amlint/routing.py` | the Alertmanager routing and inhibition simulation behind `route`, `test` and `diff` |
 | `amlint/history.py`, `amlint/replay.py` | `amlint replay`: the alerts that fired, from Prometheus' HTTP API or an exported file, and who gets each under two configs |
-| `amlint/notifications.py` | grouping, timings and the notification log, simulated over time: the notification counts in `replay` |
+| `amlint/notifications.py` | grouping, timings and the notification log, simulated over time: who gets each alert in `replay`, when, and the notification counts |
 | `amlint/implication.py` | matcher implication for `shadowed-route` |
 | `amlint/formats.py` | input formats: Secret, ConfigMap, Helm values, Mimir/Cortex, AlertmanagerConfig |
 | `amlint/grafana.py` | Grafana Alerting provisioning files, exports and Alertmanager config, read as a config |

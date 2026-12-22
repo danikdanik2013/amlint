@@ -774,18 +774,19 @@ amlint replay main.yml alertmanager.yml --prometheus http://prometheus:9090 --da
 
   DiskFilling  severity=warning, team=infra  ·  2 alerts
     - infra-slack  muted by weekends
-    nobody gets it when it fires
+    nobody gets it
     latest at 2026-12-19 22:05 UTC, instance=web-4
-
-  ReplicationLag  instance=db-2, severity=warning, team=db  ·  1 alert
-    - db-slack  inhibited by inhibit_rules[0] (alertmanager.yml:18:5) while alertname=NodeDown, instance=db-2, severity=critical, team=infra fires
-    nobody gets it when it fires
-    at 2026-12-09 11:05 UTC
 
   PostgresDown  env=prod, severity=critical, team=db  ·  3 alerts
     - db-pager
     + db-slack
     latest at 2026-12-20 03:12 UTC, instance=db-1
+
+──────── Alerts that come later ────────
+
+  ReplicationLag  instance=db-2, severity=warning, team=db  ·  1 alert
+    ~ db-slack  40m later: inhibited by inhibit_rules[0] (alertmanager.yml:18:5) while alertname=NodeDown, instance=db-2, severity=critical, team=infra fires
+    at 2026-12-09 11:05 UTC
 
 ─── Notifications each receiver gets ───
 
@@ -797,7 +798,7 @@ amlint replay main.yml alertmanager.yml --prometheus http://prometheus:9090 --da
   1 other gets as many as before
 
 ────────────────────────────────────────
-  6 lose a receiver  ·  0 only gain one  ·  4 unchanged
+  5 lose a receiver  ·  1 comes later  ·  0 only gain one  ·  4 unchanged
 ```
 
 Here the new config pages the database team only for `env="production"`, but the alerts say
@@ -805,8 +806,11 @@ Here the new config pages the database team only for `env="production"`, but the
 silent.
 
 - `-` is a receiver that no longer gets the alerts, `+` one that gets them now. The reason
-  follows when a route still leads there: the alert is inhibited, the route is muted, or the
-  receiver has no integration.
+  follows when a route still leads there: the alert is inhibited, the route is muted, the
+  receiver has no integration, or the alert [resolved too soon](#replay-alert).
+- `~` is a receiver that still gets the alerts, but later: they are inhibited or muted at
+  first, and still fire when that ends. It says `sooner, before:` when the old config held them
+  back. For several alerts, the time is the longest one.
 - Alerts that lose a receiver come first, and among them those nobody gets any more.
 - Alerts with the same name and the same change are one entry. It shows the labels they have
   in common, how many there were, and the latest one with its other labels.
@@ -814,8 +818,8 @@ silent.
   group. It lists only the receivers that get more or fewer of them. `all receivers` is the
   total, with the ones it doesn't list.
 
-`replay` exits `1` if an alert **loses** a receiver, and `0` otherwise. Gaining one is fine.
-Use `--exit-zero` when a change moves alerts on purpose.
+`replay` exits `1` if an alert **loses** a receiver, and `0` otherwise, even if some alerts come
+later: check that list yourself. Use `--exit-zero` when a change moves alerts on purpose.
 
 **Options**
 
@@ -830,28 +834,38 @@ Use `--exit-zero` when a change moves alerts on purpose.
 | `--exit-zero` | Exit `0` even if an alert loses a receiver |
 | `--input-format`, `--matcher-strategy` | As for [`check`](#check) |
 
-`--format json` gives the `history` period, the number of `alerts`, how many are `losing` a
-receiver, only `gaining` one, or `unchanged`, the `changes` and the `notifications`. Each
-change has:
+`--format json` gives the `history` period, the number of `alerts`, the `changes` and the
+`notifications`. Every alert counts in one of `losing` (a receiver), `later`, `gaining`,
+`sooner` and `unchanged`, the first that fits. Each change has:
 
 - `alertname`, the common `labels`, and the `count` of alerts
 - the `lost` and `gained` receivers. For a lost one, `reason` says why the new config doesn't
   deliver to it, and for a gained one, why the old config didn't: `not-routed`, `inhibited`,
-  `muted`, `inactive` (outside its `active_time_intervals`) or `no-integration`
-- `undelivered`: whether nobody gets these alerts any more when they fire
+  `muted`, `inactive` (outside its `active_time_intervals`), `resolved` (before its group was
+  sent) or `no-integration`
+- the receivers that get them `later` or `sooner`, with the `reason` they were held back and the
+  difference in `seconds`, the longest one for several alerts
+- `undelivered`: whether nobody gets these alerts any more
 - the latest alert as `example`, with its `old` and `new` receivers
 
 `notifications` has the `old` and `new` count for every `receiver` and `integration`, the ones
 that don't change too.
 
-**How an alert is replayed**
+### How an alert is replayed { #replay-alert }
 
 - The history is the `ALERTS{alertstate="firing"}` series, which Prometheus stores for every
   alerting rule. `replay` only reads it, through `/api/v1/query_range`, in queries of a day or
   less.
-- Each alert is judged at the moment it started firing. It is routed as in
-  [`route`](#route). The other alerts firing at that moment can
-  [inhibit](#inhibition) it, and mute and active time intervals are checked at that time.
+- Each alert is followed from the moment it fires until it resolves, through the notifications
+  Alertmanager would send. It is routed as in [`route`](#route). A receiver gets the alert if
+  one notification says that it fires.
+- An alert that is [inhibited](#inhibition) or muted at first is sent when that ends, if it
+  still fires. It is lost if it resolves before that, or if the history ends.
+- An alert that resolves before the next notification of its group is lost too. That is up to
+  `group_wait` for a new group and up to `group_interval` for one that exists, so a wider
+  `group_by` can lose short alerts.
+- "Later" means later by a `group_interval` or more, because of an inhibition or a time
+  interval. Smaller differences depend only on when the group happens to be sent.
 - An alert that stops and fires again counts as two.
 - A receiver without any integration, such as `null`, gets nothing, so no alert can lose it.
 - An empty old file means nothing was routed before, as in [`diff`](#diff).
@@ -864,7 +878,8 @@ repeats alerts:
 
 - **Grouping.** Alerts with the same `group_by` labels go out together. The first notification
   of a group waits for `group_wait`, and changes to the group are sent every `group_interval`.
-- **Short alerts.** One that resolves within `group_wait` is never sent.
+- **Short alerts.** One that resolves within `group_wait` is never sent. The list of alerts
+  shows it if only one of the configs is too slow for it.
 - **Repeats.** While nothing changes, the notification is repeated after `repeat_interval`, at
   the next `group_interval`. With the defaults that is every 4h5m, not every 4h. Alertmanager
   forgets a notification after 5 days (`--data.retention`), so a longer `repeat_interval`
@@ -878,6 +893,7 @@ repeats alerts:
 These rules are [tested against a real Alertmanager](fidelity.md). Expect small differences
 from your own numbers all the same: `replay` knows when an alert fired only to the step, 1
 minute by default, so two alerts seconds apart may share a notification in one and not in the
+other. For the same reason, an alert of a minute or two may be lost in one and sent in the
 other. Compare the two columns with each other rather than with your Slack channel.
 
 ### Replay in CI without access to Prometheus { #replay-export }
@@ -914,10 +930,8 @@ amlint replay main.yml alertmanager.yml --history alerts.json
   doesn't inhibit other alerts. A smaller `--step` doesn't help.
 - **Silences.** Past silences aren't replayed: an alert somebody had silenced counts as
   delivered, and so do its notifications.
-- **What happens after an alert starts firing**, in the list of alerts. When an inhibition or a
-  mute interval ends while the alert still fires, Alertmanager notifies then. The list still
-  shows it as held back; the number of notifications includes it. An alert that was already
-  firing when the history starts is judged at that time.
+- **What happened before the history.** An alert that was already firing when the history starts
+  is taken to start then.
 - **Restarts and failures.** Notifications are counted as if one Alertmanager ran all the time
   and every delivery worked.
 - **More than Prometheus keeps.** Its default retention is 15 days. The first line of the
