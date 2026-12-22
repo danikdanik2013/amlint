@@ -866,6 +866,11 @@ amlint replay main.yml alertmanager.yml --history alerts.json
   `cluster`, replay treats it as missing.
 - **Alerts shorter than the step.** An alert that started and stopped between two looks isn't
   counted, and one that paused for less than a step counts once. Use a smaller `--step`.
+- **Rules evaluated less often than every 5 minutes.** Prometheus shows a sample for only 5
+  minutes, unless `--query.lookback-delta` says otherwise. With `interval: 10m` on a rule
+  group, an alert that fires all the time seems to stop between evaluations. Replay then
+  counts it once per evaluation, and in the gaps it doesn't inhibit other alerts. A smaller
+  `--step` doesn't help.
 - **Silences.** Past silences aren't replayed: an alert somebody had silenced counts as
   delivered.
 - **What happens after an alert starts firing.** When an inhibition or a mute interval ends
