@@ -1,14 +1,18 @@
-"""`amlint replay`: who got each alert that really fired, under an old and a new config.
+"""`amlint replay`: who got each alert that really fired, under an old and a new config, and how
+many notifications each receiver got.
 
 Every alert of a history (history.py) goes through both configs at the moment it started
 firing, the way Alertmanager's notification pipeline decides (notify.go): an inhibited alert
 reaches nobody, and a route sends nothing outside its active_time_intervals or during its
-mute_time_intervals. The other alerts firing at that moment are the inhibition sources.
+mute_time_intervals. The other alerts firing at that moment are the inhibition sources. What
+happens later in the life of an alert, such as a mute interval that ends while it still fires,
+doesn't change who gets it here.
 
-Not simulated: grouping and timings (so no count of notifications), silences, and what
-happens later in the life of an alert, such as a mute interval that ends while it still fires.
+The notifications are counted over the whole life of the alerts, with grouping and timings: see
+notifications.py. Silences aren't known, so neither part has them.
 """
 
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from itertools import groupby
@@ -22,6 +26,7 @@ from .linter import (
     _scalar,
     _time_intervals,
 )
+from .notifications import Firing, Notifier
 from .routing import Inhibition, Inhibitor, Router, RoutingError
 from .timeintervals import Entry, IntervalError, active_at, zone
 
@@ -62,6 +67,7 @@ class Side:
         self._router = Router(cfg.get("route"))
         self._inhibitor = Inhibitor(cfg.get("inhibit_rules"))
         self._intervals = _used_intervals(cfg)
+        self.notifier = Notifier(cfg, self._router, self._inhibitor, self._intervals)
         self._empty = {_scalar(r.get("name")) for r in _receivers(cfg)
                        if not any(r.get(k) for k in _INTEGRATION_KEYS)}
         # "Local" is the time zone of the machine Alertmanager runs on
@@ -84,6 +90,14 @@ class Side:
                 out.append(self._outcome(
                     alert.labels, self._inhibitor.inhibited_by(alert.labels, sources), active))
         return out
+
+    def notifications(self, history: History) -> Dict[Tuple[str, str], int]:
+        """How many notifications each (receiver, integration) sends for the alerts."""
+        # An alert resolved at some point of the step after the last one it was seen at. One
+        # that fires at the end of the history hasn't resolved in it.
+        fired = (Firing(a.labels, a.start, a.end + history.step) for a in history.alerts)
+        return Counter((n.integration.receiver, n.integration.kind)
+                       for n in self.notifier.notifications(fired, history.end))
 
     def _outcome(self, labels: Dict[str, str], inhibition: Optional[Inhibition],
                  active: set) -> Outcome:
@@ -151,9 +165,19 @@ class Change:
 
 
 @dataclass
+class Count:
+    """How many notifications an integration of a receiver sends under each config."""
+    receiver: str
+    integration: str  # "slack" for all of its slack_configs
+    old: int
+    new: int
+
+
+@dataclass
 class Replay:
     alerts: int
     changes: List[Change]  # alerts that lose a receiver first
+    notifications: List[Count]  # the biggest changes first
 
     @property
     def losing(self) -> int:
@@ -191,5 +215,11 @@ def replay(history: History, old: Side, new: Side) -> Replay:
         change.labels = {k: v for k, v in change.labels.items() if alert.labels.get(k) == v}
         change.example, change.old, change.new = alert, before, after
         change.lost, change.gained = lost, gained
-    return Replay(len(history.alerts), sorted(changes.values(), key=lambda c: (
-        not c.lost, not c.undelivered, -c.count, c.alertname, sorted(c.labels.items()))))
+    sent_old, sent_new = old.notifications(history), new.notifications(history)
+    counts = [Count(*who, sent_old.get(who, 0), sent_new.get(who, 0))
+              for who in sorted({*sent_old, *sent_new})]
+    return Replay(
+        len(history.alerts),
+        sorted(changes.values(), key=lambda c: (
+            not c.lost, not c.undelivered, -c.count, c.alertname, sorted(c.labels.items()))),
+        sorted(counts, key=lambda c: -abs(c.new - c.old)))

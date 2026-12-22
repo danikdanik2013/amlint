@@ -23,7 +23,7 @@ amlint route alertmanager.yml team=db severity=critical   # where does this aler
 amlint route alertmanager.yml alertname=DiskFull --firing alertname=NodeDown   # is it inhibited?
 amlint test alertmanager.yml tests.yml                # routing unit tests
 amlint diff old.yml new.yml                           # what a change does to routing
-amlint replay old.yml new.yml --prometheus http://prometheus:9090 --days 30   # which alerts that fired would lose a receiver; exit 1 if any
+amlint replay old.yml new.yml --prometheus http://prometheus:9090 --days 30   # which alerts that fired would lose a receiver (exit 1 if any), and how many notifications each receiver gets under both
 amlint replay --prometheus http://prometheus:9090 --export alerts.json   # save the history (label values from production)
 amlint replay old.yml new.yml --history alerts.json   # replay from the file, for CI that can't reach Prometheus
 amlint fix alertmanager.yml                           # rewrite deprecated match:/source_match: syntax
@@ -58,7 +58,7 @@ Output formats: text (default), `--format json`, `--format sarif` (GitHub Code S
 ## Optional
 
 - [Full documentation in one file](https://danikdanik2013.github.io/amlint/llms-full.txt): every page above concatenated
-- [Fidelity](https://raw.githubusercontent.com/danikdanik2013/amlint/main/docs/fidelity.md): how the routing and inhibition simulation is checked against real Alertmanager, and the known differences
+- [Fidelity](https://raw.githubusercontent.com/danikdanik2013/amlint/main/docs/fidelity.md): how the simulation of routing, inhibition and notifications is checked against real Alertmanager, and the known differences
 - [Changelog](https://raw.githubusercontent.com/danikdanik2013/amlint/main/CHANGELOG.md)
 - [Contributing](https://raw.githubusercontent.com/danikdanik2013/amlint/main/CONTRIBUTING.md)
 - [Source code](https://github.com/danikdanik2013/amlint)

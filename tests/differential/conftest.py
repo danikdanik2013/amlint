@@ -1,11 +1,12 @@
 """
 Differential tests: amlint against the real Alertmanager. Run them with
 `scripts/differential.sh`, which fetches a release; they are skipped when amtool (or, for
-the inhibition test, alertmanager) is not on PATH.
+the inhibition and notification tests, alertmanager) is not on PATH.
 
     AMLINT_DIFF_SEED       Hypothesis seed (default 0): the same seed generates the same cases
     AMLINT_DIFF_EXAMPLES   generated configs per routing / validation test (default 300)
     AMLINT_DIFF_INHIBIT_EXAMPLES   configs for the inhibition test, one Alertmanager each (40)
+    AMLINT_DIFF_TIMELINES  alert timelines for the notification test, all at once (100)
 """
 
 import os
@@ -21,6 +22,7 @@ except ImportError:  # pragma: no cover - hypothesis is a dev dependency
 SEED = int(os.environ.get("AMLINT_DIFF_SEED", "0"))
 EXAMPLES = int(os.environ.get("AMLINT_DIFF_EXAMPLES", "300"))
 INHIBIT_EXAMPLES = int(os.environ.get("AMLINT_DIFF_INHIBIT_EXAMPLES", "40"))
+TIMELINES = int(os.environ.get("AMLINT_DIFF_TIMELINES", "100"))
 
 if hypothesis is not None:
     from hypothesis import HealthCheck, Phase, settings

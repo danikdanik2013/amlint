@@ -2,7 +2,8 @@ name: Alertmanager differential
 
 # amlint against the real Alertmanager on generated configs: routing against
 # `amtool config routes test`, error-level findings against `amtool check-config`, and
-# inhibition against a running alertmanager. See tests/differential/ and CONTRIBUTING.md.
+# inhibition and notifications against a running alertmanager. See tests/differential/ and
+# CONTRIBUTING.md.
 
 on:
   pull_request:
@@ -14,6 +15,8 @@ on:
       - amlint/formats.py
       - amlint/explains.py
       - amlint/timeintervals.py
+      - amlint/notifications.py
+      - amlint/replay.py
       - tests/differential/**
       - scripts/fetch_alertmanager.py
       - scripts/differential.sh
@@ -27,6 +30,8 @@ on:
       - amlint/formats.py
       - amlint/explains.py
       - amlint/timeintervals.py
+      - amlint/notifications.py
+      - amlint/replay.py
       - tests/differential/**
       - scripts/fetch_alertmanager.py
       - scripts/differential.sh
@@ -83,4 +88,5 @@ jobs:
           AMLINT_DIFF_SEED: ${{ github.event_name == 'schedule' && github.run_id || inputs.seed || '0' }}
           AMLINT_DIFF_EXAMPLES: ${{ github.event_name == 'schedule' && '1500' || inputs.examples || '300' }}
           AMLINT_DIFF_INHIBIT_EXAMPLES: ${{ github.event_name == 'schedule' && '150' || '40' }}
+          AMLINT_DIFF_TIMELINES: ${{ github.event_name == 'schedule' && '200' || '100' }}
         run: scripts/differential.sh -v -p no:cacheprovider --hypothesis-show-statistics

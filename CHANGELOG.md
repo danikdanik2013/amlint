@@ -10,7 +10,11 @@
   receiver. `--export` saves the history to a file and `--history` replays from it, for CI
   that can't reach Prometheus. The docs list
   [what it can't see](https://danikdanik2013.github.io/amlint/usage/#replay-limits), such as
-  `external_labels` and past silences. It doesn't count notifications yet.
+  `external_labels` and past silences.
+- `amlint replay` also counts the notifications each receiver gets under both configs, so you
+  see what a new `group_by`, `group_wait`, `group_interval` or `repeat_interval` does to your
+  Slack channel or pager. The simulation of grouping and timings is tested against a real
+  Alertmanager 0.33.1, 0.34.2 and 0.35.1.
 
 ### Fixed
 - Editor docs: Cursor, VSCodium and Gitpod get the VS Code extension from

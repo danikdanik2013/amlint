@@ -2,6 +2,7 @@
 Run: python3 -m pytest test_replay.py -v"""
 
 import json
+import random
 import socket
 import threading
 import time
@@ -12,9 +13,10 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from amlint import history
+from amlint import history, notifications
 from amlint.cli import main
 from amlint.history import DAY, MAX_POINTS, Alert, History, HistoryError, chunks, fetch
+from amlint.notifications import Firing
 from amlint.replay import Side, replay
 
 
@@ -335,6 +337,182 @@ def test_alerts_left_with_nobody_come_first_then_other_losses_then_gains():
     assert (result.losing, result.gaining, result.unchanged) == (3, 3, 1)
 
 
+# ── Notifications ────────────────────────────────────────────────────
+
+MINUTE, HOUR = 60, 3600
+
+
+def sent(route, *alerts, until=30 * DAY, receivers=None, **cfg):
+    """What the receiver "r" gets, as (time, firing, resolved) with the alerts' names, for alerts
+    given as (name, from, to) or (name, from, to, labels). Times are in seconds from 0."""
+    receivers = receivers or [{"name": "r", "webhook_configs": [{"url": "http://r"}]}]
+    notifier = Side({"route": {"receiver": "r", **route}, "receivers": receivers, **cfg}).notifier
+    fired = [Firing({"alertname": name, **(more[0] if more else {})}, start, end)
+             for name, start, end, *more in alerts]
+
+    def names(items):
+        return " ".join(sorted(a["alertname"] for a in items))
+    return [(n.at, names(n.firing), names(n.resolved))
+            for n in sorted(notifier.notifications(fired, until), key=lambda n: n.at)]
+
+
+def test_a_group_waits_then_reports_changes_every_group_interval():
+    # A and B fire within group_wait, C later; the defaults are 30s, 5m and 4h
+    assert sent({}, ("A", 0, 7 * MINUTE), ("B", 20, 20 * MINUTE), ("C", 60, 20 * MINUTE)) == [
+        (30, "A B", ""),
+        (30 + 5 * MINUTE, "A B C", ""),
+        (30 + 10 * MINUTE, "B C", "A"),
+        (30 + 20 * MINUTE, "", "B C"),
+    ]
+
+
+def test_group_by_decides_how_many_groups_there_are():
+    alerts = [(name, 0, HOUR, {"team": team}) for name, team in (
+        ("A", "x"), ("B", "x"), ("C", "y"), ("D", ""))]
+
+    def first(group_by):
+        return sorted(firing for at, firing, _ in sent({"group_by": group_by}, *alerts,
+                                                       until=MINUTE))
+    assert first([]) == ["A B C D"]
+    assert first(["team"]) == ["A B", "C", "D"]
+    assert first(["..."]) == ["A", "B", "C", "D"]
+
+
+def test_a_repeat_waits_for_the_flush_after_repeat_interval():
+    # the notification took a moment to arrive, so at 4h it isn't 4h old yet
+    assert [at for at, _, _ in sent({}, ("A", 0, DAY), until=9 * HOUR)] == [
+        30, 30 + 4 * HOUR + 5 * MINUTE, 30 + 8 * HOUR + 10 * MINUTE]
+    # not a multiple of group_interval: the next flush after it
+    assert [at for at, _, _ in sent({"repeat_interval": "7m"}, ("A", 0, DAY), until=HOUR / 2)] == [
+        30, 30 + 10 * MINUTE, 30 + 20 * MINUTE]
+
+
+def test_a_repeat_interval_longer_than_alertmanager_remembers():
+    times = [at for at, _, _ in sent({"repeat_interval": "30d"}, ("A", 0, 30 * DAY),
+                                     until=11 * DAY)]
+    assert times == [30, 30 + 5 * DAY + 5 * MINUTE, 30 + 10 * DAY + 10 * MINUTE]
+
+
+def test_an_alert_that_resolves_within_group_wait_is_not_sent():
+    assert sent({"group_wait": "2m"}, ("A", 0, MINUTE)) == []
+
+
+def test_a_new_group_starts_after_all_alerts_resolved():
+    assert sent({}, ("A", 0, 60), ("A", 6 * MINUTE, 7 * MINUTE)) == [
+        (30, "A", ""), (30 + 5 * MINUTE, "", "A"),
+        (6 * MINUTE + 30, "A", ""), (11 * MINUTE + 30, "", "A")]
+    # back before the group's next flush, it never seemed to stop
+    assert sent({}, ("A", 0, 60), ("A", 3 * MINUTE, HOUR), until=HOUR) == [(30, "A", "")]
+
+
+def test_only_integrations_with_send_resolved_say_so():
+    receivers = [{"name": "r", "slack_configs": [{"channel": "#a"}],
+                  "pagerduty_configs": [{"routing_key": "k"}],
+                  "webhook_configs": [{"url": "http://a", "send_resolved": False},
+                                      {"url": "http://b"}]}]
+    side = Side({"route": {"receiver": "r"}, "receivers": receivers})
+    history = History(0, DAY, 60, [Alert({"alertname": "A"}, 0, HOUR)])
+    assert side.notifications(history) == {
+        ("r", "slack"): 1, ("r", "pagerduty"): 2, ("r", "webhook"): 3}
+
+
+def test_grafana_contact_points_are_counted_by_their_type():
+    side = Side({"route": {"receiver": "r"}, "receivers": [
+        {"name": "r", "grafana_managed_receiver_configs": [
+            {"type": "slack"}, {"type": "email", "disableResolveMessage": True}]}]})
+    history = History(0, DAY, 60, [Alert({"alertname": "A"}, 0, HOUR)])
+    assert side.notifications(history) == {("r", "slack"): 2, ("r", "email"): 1}
+
+
+INHIBIT = {"inhibit_rules": [{"source_matchers": ['alertname="Source"'],
+                              "target_matchers": ['alertname=~"A|B"']}]}
+
+
+def test_an_inhibited_alert_is_sent_when_the_inhibition_ends():
+    route = {"group_by": ["alertname"]}
+    source = ("Source", 0, 10 * MINUTE)
+    got = [n for n in sent(route, source, ("A", 0, HOUR), **INHIBIT) if "Source" not in str(n)]
+    assert got == [(30 + 10 * MINUTE, "A", ""), (30 + HOUR, "", "A")]
+    # nobody hears of one that is gone by then
+    got = [n for n in sent(route, source, ("A", 0, 5 * MINUTE), **INHIBIT)
+           if "Source" not in str(n)]
+    assert got == []
+
+
+def test_an_alert_that_resolved_unseen_is_not_new_when_it_comes_back():
+    alerts = [("A", 0, 20 * MINUTE), ("Source", 10 * MINUTE, 30 * MINUTE), ("A", HOUR, 9 * HOUR)]
+    got = [n for n in sent({"group_by": ["alertname"]}, *alerts, until=5 * HOUR, **INHIBIT)
+           if "Source" not in str(n)]
+    # it was reported as firing at 30s, and never as resolved, so what comes at 4h is a repeat
+    assert got == [(30, "A", ""), (HOUR + 30 + 3 * HOUR + 5 * MINUTE, "A", "")]
+
+
+def test_a_muted_route_sends_when_the_interval_ends():
+    night = [{"name": "night", "time_intervals": [
+        {"times": [{"start_time": "00:00", "end_time": "06:00"}]}]}]
+    alerts = [("A", 0, 7 * HOUR), ("B", 0, HOUR)]  # from midnight, 1970-01-01
+    assert sent({"mute_time_intervals": ["night"]}, *alerts, time_intervals=night)[0] == (
+        6 * HOUR + 30, "A", "")
+    assert sent({"active_time_intervals": ["night"]}, *alerts, time_intervals=night) == [
+        (30, "A B", ""), (HOUR + 30, "A", "B"), (5 * HOUR + 5 * MINUTE + 30, "A", "")]
+
+
+def test_skipping_quiet_flushes_changes_nothing(monkeypatch):
+    rng = random.Random(3)
+    cfg = {"route": {"receiver": "r", "group_by": ["alertname"], "routes": [
+               {"matchers": ['team="x"'], "receiver": "s", "group_by": [], "continue": True,
+                "repeat_interval": "50m", "mute_time_intervals": ["odd"]},
+               {"matchers": ['team=~"x|y"'], "group_interval": "3m", "repeat_interval": "40m",
+                "active_time_intervals": ["odd"]}]},
+           "receivers": [{"name": "r", "webhook_configs": [{"url": "http://r"}]},
+                         {"name": "s", "slack_configs": [{"channel": "#s"}],
+                          "webhook_configs": [{"url": "http://s"}]}],
+           "inhibit_rules": [{"source_matchers": ['alertname="A"'],
+                              "target_matchers": ['team=~".+"'], "equal": ["team"]}],
+           "time_intervals": [{"name": "odd", "time_intervals": [
+               {"times": [{"start_time": "01:00", "end_time": "02:07"},
+                          {"start_time": "05:03", "end_time": "07:00"}]}]}]}
+    fired = []
+    for name in "ABC":
+        for team in ("x", "y", ""):
+            at = 0
+            while at < DAY:
+                start = at + rng.randrange(1, 90) * MINUTE
+                at = start + rng.randrange(1, 200) * MINUTE
+                fired.append(Firing({"alertname": name, "team": team}, start, at))
+    side = Side(cfg)
+    quick = list(side.notifier.notifications(fired, DAY))
+    assert len(quick) > 100
+    assert {n.reason for n in quick} == {
+        notifications.FIRST, notifications.NEW_ALERTS, notifications.SOME_RESOLVED,
+        notifications.ALL_RESOLVED, notifications.REPEAT}
+    monkeypatch.setattr(notifications, "ceil", lambda flushes: 1)  # visit every one
+    assert list(side.notifier.notifications(fired, DAY)) == quick
+
+
+def test_notifications_are_compared_by_receiver_and_integration():
+    old = {"route": {"receiver": "a", "group_by": ["..."]}, "receivers": [
+        {"name": "a", "pagerduty_configs": [{"routing_key": "k"}]}]}
+    new = {"route": {"receiver": "a"}, "receivers": [
+        {"name": "a", "pagerduty_configs": [{"routing_key": "k"}],
+         "slack_configs": [{"channel": "#a"}]}]}
+    alerts = [Alert({"alertname": name}, 0, 600) for name in "ABC"]
+    result = replay(History(0, DAY, 60, alerts), Side(old), Side(new))
+    assert not result.changes
+    assert [(n.receiver, n.integration, n.old, n.new) for n in result.notifications] == [
+        ("a", "pagerduty", 6, 2), ("a", "slack", 0, 1)]
+
+
+def test_an_alert_still_firing_at_the_end_has_not_resolved():
+    side = Side({"route": {"receiver": "a"}, "receivers": [
+        {"name": "a", "webhook_configs": [{"url": "http://a"}]}]})
+    alert = {"alertname": "A"}
+    assert side.notifications(History(0, HOUR, 60, [Alert(alert, 0, HOUR)])) == {
+        ("a", "webhook"): 1}
+    assert side.notifications(History(0, HOUR, 60, [Alert(alert, 0, HOUR - 600)])) == {
+        ("a", "webhook"): 2}
+
+
 # ── The command ──────────────────────────────────────────────────────
 
 def test_cli_shows_alerts_that_lose_a_receiver(prometheus, files, capsys):
@@ -353,6 +531,12 @@ def test_cli_shows_alerts_that_lose_a_receiver(prometheus, files, capsys):
             "    + db-slack\n"
             "    latest at 2026-12-20 03:12 UTC, instance=db-2\n") in out
     assert "2 lose a receiver  ·  0 only gain one  ·  1 unchanged" in out
+    table = out[out.index("Notifications each receiver gets"):].splitlines()[2:6]
+    assert [line.split() for line in table] == [
+        ["receiver", "integration", "old", "new"],
+        ["db-pager", "pagerduty", "4", "0", "-4"],
+        ["db-slack", "slack", "1", "3", "+2"],
+        ["all", "receivers", "5", "3", "-2"]]
     assert "Slow" not in out and err == ""
     assert run(capsys, "old.yml", "new.yml", "--prometheus", prometheus.url, "--exit-zero")[0] == 0
 
@@ -382,6 +566,9 @@ inhibit_rules:
         "old": {"receivers": ["db-slack"], "missed": []},
         "new": {"receivers": [], "missed": [missed]},
     }]
+    # Slow is in the second one under both: at once, or when NodeDown has resolved
+    assert doc["notifications"] == [
+        {"receiver": "db-slack", "integration": "slack", "old": 2, "new": 2}]
 
 
 def test_cli_text_says_why(prometheus, files, capsys):
@@ -416,7 +603,22 @@ def test_cli_equal_configs_change_nothing(prometheus, files, capsys):
     prometheus.fire("2026-12-20 03:05", alertname="Slow", team="db")
     code, out, _ = run(capsys, "old.yml", "old.yml", "--prometheus", prometheus.url)
     assert code == 0 and "Every alert reaches the same receivers." in out
+    assert "Every receiver gets as many notifications as before." in out
     assert "  1 alert fired from" in out
+
+
+def test_cli_counts_notifications_when_only_the_grouping_changes(prometheus, files, capsys):
+    files(new=OLD.replace("  receiver: default\n", "  receiver: default\n  group_by: [instance]\n"))
+    for instance in ("db-1", "db-2", "db-3"):
+        prometheus.fire("2026-12-20 03:05", alertname="Slow", team="db", instance=instance)
+    prometheus.fire("2026-12-20 03:05", alertname="Other")
+    code, out, _ = run(capsys, "old.yml", "new.yml", "--prometheus", prometheus.url)
+    assert code == 0 and "Every alert reaches the same receivers." in out
+    assert "lose a receiver" not in out
+    table = out[out.index("Notifications each receiver gets"):].splitlines()[3:6]
+    assert [line.split() for line in table] == [
+        ["db-slack", "slack", "1", "3", "+2"], ["all", "receivers", "3", "5", "+2"],
+        "1 other gets as many as before".split()]
 
 
 def test_cli_reads_the_formats_diff_reads(prometheus, files, capsys):
@@ -582,6 +784,8 @@ def test_flags_that_do_not_go_together(files, capsys, argv, message):
     ("route: {receiver: a, routes: [{mute_time_intervals: [x]}]}\n"
      "time_intervals: [{name: x, time_intervals: [{months: ['13']}]}]\n",
      "time_intervals[0]: time interval 'x' is not valid"),
+    ("route: {receiver: a, routes: [{group_interval: 0s}]}\n",
+     "route.routes[0]: group_interval cannot be zero"),
     ("route: {receiver: a}\ninhibit_rules: [{source_matchers: ['a=~\"(\"']}]\n",
      "inhibit_rules[0]"),
 ])

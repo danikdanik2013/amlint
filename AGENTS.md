@@ -25,6 +25,7 @@ newer syntax or add dependencies casually.
 | `amlint/lsp.py` | `amlint lsp`: the language server (diagnostics, hover on routes, quick fixes), standard library only |
 | `amlint/routing.py` | the Alertmanager routing and inhibition simulation behind `route`, `test` and `diff` |
 | `amlint/history.py`, `amlint/replay.py` | `amlint replay`: the alerts that fired, from Prometheus' HTTP API or an exported file, and who gets each under two configs |
+| `amlint/notifications.py` | grouping, timings and the notification log, simulated over time: the notification counts in `replay` |
 | `amlint/implication.py` | matcher implication for `shadowed-route` |
 | `amlint/formats.py` | input formats: Secret, ConfigMap, Helm values, Mimir/Cortex, AlertmanagerConfig |
 | `amlint/grafana.py` | Grafana Alerting provisioning files, exports and Alertmanager config, read as a config |
@@ -63,8 +64,8 @@ scripts/differential.sh                     # optional: compare with real Alertm
   docs/index.md.
 - **Findings must be quiet on real configs.** Run `amlint check` on
   `testdata/real-world/*` and `testdata/formats/*`, and don't add noise there.
-- **The routing simulation must match Alertmanager.** Change `routing.py` only together
-  with a test. If behaviour could differ from Alertmanager, run the differential tests.
+- **The simulation must match Alertmanager.** Change `routing.py` and `notifications.py` only
+  together with a test. If behaviour could differ from Alertmanager, run the differential tests.
 - **CHANGELOG.md:** add every user-visible change under `## [Unreleased]`.
 - **Docs are written for busy SREs.** Use short sentences and lead with what goes wrong
   and how to fix it. Every example must be true for the current CLI.
