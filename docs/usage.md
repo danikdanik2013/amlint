@@ -761,7 +761,7 @@ comment and keeps it up to date.
 
 `diff` shows which alerts *could* go somewhere else. `replay` shows which ones *would have*:
 it takes the alerts that fired in the last 30 days from Prometheus and sends each one through
-both configs, old first.
+both configs, old first. It also counts the notifications each receiver would have got.
 
 ```bash
 amlint replay main.yml alertmanager.yml --prometheus http://prometheus:9090 --days 30
@@ -787,12 +787,22 @@ amlint replay main.yml alertmanager.yml --prometheus http://prometheus:9090 --da
     + db-slack
     latest at 2026-12-20 03:12 UTC, instance=db-1
 
+─── Notifications each receiver gets ───
+
+  receiver         integration    old    new
+  db-pager         pagerduty        6      0    -6
+  db-slack         slack            2      5    +3
+  infra-slack      slack            4      2    -2
+  all receivers                   183    178    -5
+  1 other gets as many as before
+
 ────────────────────────────────────────
   6 lose a receiver  ·  0 only gain one  ·  4 unchanged
 ```
 
 Here the new config pages the database team only for `env="production"`, but the alerts say
-`env=prod`. Three real outages would have gone to Slack.
+`env=prod`. Three real outages would have gone to Slack, and the pager would have stayed
+silent.
 
 - `-` is a receiver that no longer gets the alerts, `+` one that gets them now. The reason
   follows when a route still leads there: the alert is inhibited, the route is muted, or the
@@ -800,6 +810,9 @@ Here the new config pages the database team only for `env="production"`, but the
 - Alerts that lose a receiver come first, and among them those nobody gets any more.
 - Alerts with the same name and the same change are one entry. It shows the labels they have
   in common, how many there were, and the latest one with its other labels.
+- The table counts [notifications](#replay-notifications), not alerts: one can hold a whole
+  group. It lists only the receivers that get more or fewer of them. `all receivers` is the
+  total, with the ones it doesn't list.
 
 `replay` exits `1` if an alert **loses** a receiver, and `0` otherwise. Gaining one is fine.
 Use `--exit-zero` when a change moves alerts on purpose.
@@ -818,7 +831,8 @@ Use `--exit-zero` when a change moves alerts on purpose.
 | `--input-format`, `--matcher-strategy` | As for [`check`](#check) |
 
 `--format json` gives the `history` period, the number of `alerts`, how many are `losing` a
-receiver, only `gaining` one, or `unchanged`, and the `changes`. Each change has:
+receiver, only `gaining` one, or `unchanged`, the `changes` and the `notifications`. Each
+change has:
 
 - `alertname`, the common `labels`, and the `count` of alerts
 - the `lost` and `gained` receivers. For a lost one, `reason` says why the new config doesn't
@@ -826,6 +840,9 @@ receiver, only `gaining` one, or `unchanged`, and the `changes`. Each change has
   `muted`, `inactive` (outside its `active_time_intervals`) or `no-integration`
 - `undelivered`: whether nobody gets these alerts any more when they fire
 - the latest alert as `example`, with its `old` and `new` receivers
+
+`notifications` has the `old` and `new` count for every `receiver` and `integration`, the ones
+that don't change too.
 
 **How an alert is replayed**
 
@@ -838,6 +855,30 @@ receiver, only `gaining` one, or `unchanged`, and the `changes`. Each change has
 - An alert that stops and fires again counts as two.
 - A receiver without any integration, such as `null`, gets nothing, so no alert can lose it.
 - An empty old file means nothing was routed before, as in [`diff`](#diff).
+
+### How many notifications you get { #replay-notifications }
+
+A new `group_by` or `repeat_interval` doesn't change who gets an alert, but it can turn 10
+Slack messages a day into 200. `replay` counts them by simulating how Alertmanager groups and
+repeats alerts:
+
+- **Grouping.** Alerts with the same `group_by` labels go out together. The first notification
+  of a group waits for `group_wait`, and changes to the group are sent every `group_interval`.
+- **Short alerts.** One that resolves within `group_wait` is never sent.
+- **Repeats.** While nothing changes, the notification is repeated after `repeat_interval`, at
+  the next `group_interval`. With the defaults that is every 4h5m, not every 4h. Alertmanager
+  forgets a notification after 5 days (`--data.retention`), so a longer `repeat_interval`
+  still repeats after 5 days.
+- **Resolved messages** count too, for integrations with `send_resolved`. It is off by default
+  for Slack, email, WeChat and Rocket.Chat, and on for the others.
+- **Inhibitions and time intervals** are checked at every notification. An alert that still
+  fires when its inhibition or mute interval ends is sent then, and counts.
+- **Each integration counts.** A receiver with Slack and PagerDuty sends two notifications.
+
+These rules are [tested against a real Alertmanager](fidelity.md). Expect small differences
+from your own numbers all the same: `replay` knows when an alert fired only to the step, 1
+minute by default, so two alerts seconds apart may share a notification in one and not in the
+other. Compare the two columns with each other rather than with your Slack channel.
 
 ### Replay in CI without access to Prometheus { #replay-export }
 
@@ -869,15 +910,16 @@ amlint replay main.yml alertmanager.yml --history alerts.json
 - **Rules evaluated less often than every 5 minutes.** Prometheus shows a sample for only 5
   minutes, unless `--query.lookback-delta` says otherwise. With `interval: 10m` on a rule
   group, an alert that fires all the time seems to stop between evaluations. Replay then
-  counts it once per evaluation, and in the gaps it doesn't inhibit other alerts. A smaller
-  `--step` doesn't help.
+  counts it once per evaluation, with more notifications than you got, and in the gaps it
+  doesn't inhibit other alerts. A smaller `--step` doesn't help.
 - **Silences.** Past silences aren't replayed: an alert somebody had silenced counts as
-  delivered.
-- **What happens after an alert starts firing.** When an inhibition or a mute interval ends
-  while the alert still fires, Alertmanager notifies then. Replay still shows it as
-  held back. An alert that was already firing when the history starts is judged at that time.
-- **How many notifications you get.** Grouping, `group_wait`, `group_interval` and
-  `repeat_interval` aren't simulated.
+  delivered, and so do its notifications.
+- **What happens after an alert starts firing**, in the list of alerts. When an inhibition or a
+  mute interval ends while the alert still fires, Alertmanager notifies then. The list still
+  shows it as held back; the number of notifications includes it. An alert that was already
+  firing when the history starts is judged at that time.
+- **Restarts and failures.** Notifications are counted as if one Alertmanager ran all the time
+  and every delivery worked.
 - **More than Prometheus keeps.** Its default retention is 15 days. The first line of the
   output shows when the first alert was seen.
 - **A Prometheus that asks for a login.** There is no option for a password or a token yet.

@@ -1195,6 +1195,8 @@ def _replay_json(result, history, old, new) -> dict:
             "old": outcome(c.old, old),
             "new": outcome(c.new, new),
         } for c in result.changes],
+        "notifications": [{"receiver": n.receiver, "integration": n.integration,
+                           "old": n.old, "new": n.new} for n in result.notifications],
     }
 
 
@@ -1227,7 +1229,6 @@ def _print_replay(result, history, old, new, args) -> None:
                   soft_wrap=True)
     if not result.changes:
         console.print("  [bold green]✓[/bold green]  Every alert reaches the same receivers.\n")
-        return
     for title, changes in (("Alerts that lose a receiver", [c for c in result.changes if c.lost]),
                            ("Other changes", [c for c in result.changes if not c.lost])):
         if not changes:
@@ -1262,10 +1263,41 @@ def _print_replay(result, history, old, new, args) -> None:
             console.print(f"    [dim]{'at' if c.count == 1 else 'latest at'} "
                           f"{escape(example)}[/dim]", soft_wrap=True)
             console.print()
-    console.print(Rule(style="dim"))
-    console.print(f"  [red]{result.losing} lose a receiver[/red]"
-                  f"  ·  [green]{result.gaining} only gain one[/green]"
-                  f"  ·  {result.unchanged} unchanged\n")
+    _print_notifications(result.notifications)
+    if result.changes:
+        console.print(Rule(style="dim"))
+        console.print(f"  [red]{result.losing} lose a receiver[/red]"
+                      f"  ·  [green]{result.gaining} only gain one[/green]"
+                      f"  ·  {result.unchanged} unchanged\n")
+
+
+def _print_notifications(counts) -> None:
+    """How many notifications each receiver gets, for those the new config changes."""
+    changed = [n for n in counts if n.old != n.new]
+    if not changed:
+        console.print("  [bold green]✓[/bold green]  Every receiver gets as many notifications "
+                      "as before.\n")
+        return
+    console.print(Rule("[bold]Notifications each receiver gets[/bold]", style="dim"))
+    console.print()
+    rows = [("receiver", "integration", "old", "new", "")]
+    rows += [(n.receiver, n.integration, str(n.old), str(n.new), f"{n.new - n.old:+d}")
+             for n in changed]
+    if len(counts) > 1:
+        old, new = sum(n.old for n in counts), sum(n.new for n in counts)
+        rows.append(("all receivers", "", str(old), str(new), f"{new - old:+d}"))
+    widths = [max(map(len, column)) for column in zip(*rows)]
+    for i, row in enumerate(rows):
+        cells = [cell.ljust(w) if j < 2 else cell.rjust(w)
+                 for j, (cell, w) in enumerate(zip(row, widths))]
+        text = escape("  " + "    ".join(cells).rstrip())
+        style = "dim" if i == 0 else "bold" if i > len(changed) else ""
+        console.print(f"[{style}]{text}[/{style}]" if style else text, soft_wrap=True)
+    same = len(counts) - len(changed)
+    if same:
+        console.print(f"  [dim]{same} other{'s' if same != 1 else ''} get{'s' if same == 1 else ''}"
+                      f" as many as before[/dim]")
+    console.print()
 
 
 def _cmd_replay(args) -> int:

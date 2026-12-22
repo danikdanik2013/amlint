@@ -91,6 +91,6 @@ there. amlint adds what comes after that question:
 | Kubernetes, Helm, Mimir, AlertmanagerConfig and Grafana input | — | ✅ |
 | PR annotations, SARIF, JSON, Markdown output | — | ✅ |
 
-The routing and inhibition simulation is
-[checked in CI against real Alertmanager releases](fidelity.md), so `amlint route` and
-`amlint test` give the same answers Alertmanager would.
+The simulation of routing, inhibition and notifications is
+[checked in CI against real Alertmanager releases](fidelity.md), so `amlint route`,
+`amlint test` and `amlint replay` give the same answers Alertmanager would.

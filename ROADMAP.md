@@ -40,9 +40,8 @@ will look like.
 **0.9 is ready to release when:**
 
 - Everything above works and is documented, with examples that are true for the CLI.
-- The differential tests compare grouping and timings with a real Alertmanager, which
-  [fidelity](docs/fidelity.md#not-covered-yet) lists as not covered yet, so replay's
-  notification counts can be trusted.
+- The [differential tests](docs/fidelity.md) compare grouping and timings with a real
+  Alertmanager, so replay's notification counts can be trusted.
 - Slack previews give the same text as `amtool template render` for the same template and
   alerts.
 - The docs say what replay can't see: `external_labels` and `alert_relabel_configs`, alerts

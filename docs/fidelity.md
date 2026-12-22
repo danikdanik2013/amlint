@@ -6,13 +6,14 @@ that the simulation matches the real Alertmanager, and lists the few places wher
 [![Alertmanager differential](https://github.com/danikdanik2013/amlint/actions/workflows/differential.yml/badge.svg)](https://github.com/danikdanik2013/amlint/actions/workflows/differential.yml)
 
 !!! success "The promise"
-    On generated configs and alerts, amlint gives **the same receivers, the same inhibitions
-    and the same rejected configs** as **Alertmanager 0.33.1, 0.34.2 and 0.35.1**. Where they
+    On generated configs and alerts, amlint gives **the same receivers, the same inhibitions,
+    the same notifications and the same rejected configs** as **Alertmanager 0.33.1, 0.34.2 and 0.35.1**. Where they
     differ from each other, amlint follows the newest.
 
     Each pull request that changes the simulation is checked on 300 routing configs (with
-    several alerts each), 300 configs for config errors and 40 inhibition scenarios, against
-    each of the three versions. A weekly run tries 1,500 + 1,500 + 150 new ones.
+    several alerts each), 300 configs for config errors, 40 inhibition scenarios and about 100
+    timelines of alerts that fire and resolve, against each of the three versions. A weekly
+    run tries 1,500 + 1,500 + 150 + 200 new ones.
 
 What this means for you:
 
@@ -20,6 +21,8 @@ What this means for you:
   your Alertmanager would pick, in the same order.
 - `amlint route --firing` and `firing:` in tests mute an alert exactly when Alertmanager
   would.
+- `amlint replay` counts the notifications your Alertmanager would send for the same alerts.
+  [What replay can't see](usage.md#replay-limits) still applies.
 - When `amlint check` reports an error that it marks as also caught by amtool (`amlint list`
   shows a ✓), Alertmanager refuses to load the config, and the other way round.
 - Where amlint can't reproduce Alertmanager exactly, such as Unicode classes in regexes
@@ -34,6 +37,8 @@ What this means for you:
 | **Routing** | the receivers amlint's router returns, in order | `amtool config routes test --config.file=… label=value …` |
 | **Config errors** | an error-level finding whose code `amlint list` marks ✓ (also caught by amtool) | `amtool check-config` rejects the config |
 | **Inhibition** | whether amlint's inhibitor mutes each alert | `status.inhibitedBy` from `GET /api/v2/alerts` on a running `alertmanager`, after `POST /api/v2/alerts` |
+| **Notifications** | every notification amlint simulates: when it is sent, to which integration, for which group, and the firing and resolved alerts in it | the notifications a webhook receiver gets from a running `alertmanager` while alerts fire and resolve |
+| **`send_resolved` defaults** | whether each kind of integration sends resolved alerts | the loaded config from `GET /api/v2/status` |
 
 The inhibition test also compares each alert's receivers from the API, which is a second,
 independent routing check against the server itself.
@@ -72,6 +77,12 @@ How the job runs (`.github/workflows/differential.yml`):
 - inhibit rules with `equal:`, rules matching both sides, and alerts that match several
   rules
 
+- timelines of one to five alerts that fire and resolve several times within 16 seconds, under
+  a route with up to two child routes: `group_by` with labels, without any, and `['...']`;
+  timings from half a second up, inherited or not, with `repeat_interval` a multiple of
+  `group_interval` or not; one or two integrations with and without `send_resolved`; inhibit
+  rules; and mute and active time intervals that begin or end meanwhile
+
 When amlint and Alertmanager disagree, the test reduces the case to a minimal config and
 label set that still disagree. It prints both results and the `amtool` command that
 reproduces it. To run the tests yourself, see
@@ -94,11 +105,11 @@ skipped silently.
     choice. Grafana's fork and the Prometheus operator still refuse wrapped ranges, so
     amlint reports them in Grafana's files and in AlertmanagerConfig resources.
 - **Inhibition before Alertmanager 0.34.1.** Older releases keep one source alert per
-  inhibit rule and `equal:` value. If that alert matches both sides of the rule, they miss
-  the inhibition, even when another firing alert would inhibit. So the result depends on
-  the order the alerts arrived. 0.34.1 fixed this (#5449, #5542, #5559), and amlint follows
-  it. If you run 0.34.0 or older, Alertmanager may not mute an alert that amlint says is
-  muted, but only when another firing alert matches both sides of the rule.
+  inhibit rule and `equal:` value. If that alert matches both sides of the rule, or has
+  resolved, they miss the inhibition, even when another firing alert would inhibit. So the
+  result depends on the order the alerts arrived. 0.34.1 fixed this (#5449, #5542, #5559),
+  and amlint follows it. If you run 0.34.0 or older, Alertmanager may not mute an alert that
+  amlint says is muted, but only when several alerts match the source side of the rule.
 - **Regexes amlint declines.** Python can't evaluate Unicode classes (`\pL`, `\p{Greek}`) or
   negated POSIX classes (`[[:^alpha:]]`) the way Go does. For these, `amlint route` and
   `amlint test` exit 2 and point you to `amtool config routes test`. `amlint check` still
@@ -112,6 +123,12 @@ skipped silently.
   config with errors that `amlint check` reports, such as an undefined receiver or a root
   route without a receiver. `amlint diff` relies on this to compare a new file against an
   empty config. The config-error test covers these errors through `amlint check`.
+
+- **Repeats of a notification that arrives at once.** Alertmanager counts `repeat_interval`
+  from when the last notification was delivered. If `repeat_interval` is a multiple of
+  `group_interval`, as with the defaults, the repeat therefore waits for one more
+  `group_interval`: 4h5m, not 4h. amlint always counts it that way. A receiver that answers
+  within a few milliseconds can get the repeat at 4h.
 
 ## Alertmanager behavior amlint matches { #differences-it-found-now-fixed }
 
@@ -144,9 +161,10 @@ same way, and `amlint check` reports the cases that are probably not what you me
 ## Not covered yet
 
 - Alerts use label names from a small pool.
-- `group_by`, timings and when time intervals are active aren't compared, because amtool
-  doesn't print them. Whether amtool accepts a time interval is.
-  The inhibition test reads only receivers and inhibitions from the API.
+- Timings are compared at a scale of seconds, not hours. `group_wait: 0s`, silences, failed
+  deliveries, restarts, and clusters of several Alertmanagers aren't compared.
+- When time intervals are active is compared only for `times:` that begin or end during the
+  test. For weekdays, days, months, years and locations, only whether amtool accepts them is.
 - Only `matchers:` entries, `match:` maps, receivers and inhibit rules are generated.
   Integration settings beyond the fields amlint checks, templates, and YAML features such as
   anchors and merge keys are not. The template parser is tested against Go's own parser

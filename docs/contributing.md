@@ -113,8 +113,8 @@ section by that heading.
 
 ## Differential tests against Alertmanager
 
-amlint simulates Alertmanager's routing, inhibition and config errors in Python. These tests
-compare it with the real Alertmanager on generated configs. The
+amlint simulates Alertmanager's routing, inhibition, notifications and config errors in
+Python. These tests compare it with the real Alertmanager on generated configs. The
 [fidelity page](fidelity.md) explains what that guarantees users. Run them with one command:
 
 ```bash
@@ -131,6 +131,7 @@ The script downloads an Alertmanager release (0.35.1 by default) into
 | `test_routing.py` | amlint's receivers with `amtool config routes test`, on generated configs and label sets |
 | `test_validation.py` | `amtool check-config` rejects a config exactly when amlint reports an error whose code is in `ALSO_CAUGHT_BY_AMTOOL` |
 | `test_inhibition.py` | alerts POSTed to a running `alertmanager`: each one's `status.inhibitedBy` and receivers with amlint's simulation |
+| `test_notifications.py` | alerts that fire and resolve over 16 seconds, on a running `alertmanager` with timings of a second or so: every notification a webhook receiver gets with the ones amlint simulates |
 
 Settings, as environment variables:
 
@@ -141,6 +142,7 @@ Settings, as environment variables:
 | `AMLINT_DIFF_SEED` | `0` | the Hypothesis seed: the same seed generates the same cases |
 | `AMLINT_DIFF_EXAMPLES` | `300` | generated configs per routing and validation test |
 | `AMLINT_DIFF_INHIBIT_EXAMPLES` | `40` | inhibition scenarios, each on its own `alertmanager` |
+| `AMLINT_DIFF_TIMELINES` | `100` | alert timelines for the notification test, all at once on one `alertmanager` |
 
 ```bash
 AM_VERSION=0.33.1 scripts/differential.sh                                  # another release
@@ -156,7 +158,7 @@ AMLINT_DIFF_SEED=7 AMLINT_DIFF_EXAMPLES=2000 scripts/differential.sh -x   # expl
 **In CI**, `.github/workflows/differential.yml` runs them against the last two minor
 Alertmanager releases and the newest, on pull requests and pushes to `main` that touch
 `amlint/routing.py`, `linter.py`, `goyaml.py`, `formats.py`, `explains.py`,
-`timeintervals.py` or the differential tests. It also runs weekly with a fresh seed and more
+`timeintervals.py`, `notifications.py`, `replay.py` or the differential tests. It also runs weekly with a fresh seed and more
 examples, and you can start it by hand with a seed of your choice.
 
 When a newer Alertmanager is out, `.github/workflows/alertmanager-release.yml` fails every

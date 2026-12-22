@@ -2273,6 +2273,26 @@ def test_only_alerts_that_can_inhibit_matter():
     assert not Inhibitor(None).can_inhibit({"alertname": "NodeDown"})
 
 
+def test_inhibition_keys_agree_with_inhibited_by():
+    import itertools
+
+    from amlint.routing import Inhibitor
+    inhibitor = Inhibitor([
+        {"source_matchers": ['sev="crit"'], "target_matchers": ['sev=~"warn|"'], "equal": ["svc"]},
+        {"source_matchers": ['svc="db"'], "target_matchers": ['svc=~"db|api"'], "equal": ["env"]},
+        {"source_matchers": ['sev=~"warn|crit"', 'env="a"'], "target_matchers": ['env=~"a|b"']}])
+    alerts = [{k: v for k, v in zip(("sev", "svc", "env"), values) if v}
+              for values in itertools.product(("crit", "warn", ""), ("db", "api", ""),
+                                              ("a", "b", ""))]
+    answers = set()
+    for target, source in itertools.product(alerts, alerts):
+        inhibited = inhibitor.inhibited_by(target, [source]) is not None
+        answers.add(inhibited)
+        assert inhibited == bool(set(inhibitor.source_keys(source))
+                                 & set(inhibitor.target_keys(target))), (target, source)
+    assert answers == {True, False}
+
+
 # ── inhibition in amlint route / amlint test (CLI) ───────────────────
 
 INHIBIT_CONFIG = """\

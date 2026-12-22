@@ -374,6 +374,26 @@ class Inhibitor:
         alert = _labels(labels)
         return any(_matches(rule.source, alert) for rule in self._rules)
 
+    def source_keys(self, labels: Mapping[str, object]) -> List[tuple]:
+        """What a firing alert with these labels inhibits: every alert that has one of these
+        keys among its target_keys. Gives the same answer as inhibited_by, for looking up the
+        sources of many alerts."""
+        alert = _labels(labels)
+        return [(rule.path, _equal_values(rule, alert), _matches(rule.target, alert))
+                for rule in self._rules if _matches(rule.source, alert)]
+
+    def target_keys(self, labels: Mapping[str, object]) -> List[tuple]:
+        alert = _labels(labels)
+        keys = []
+        for rule in self._rules:
+            if not _matches(rule.target, alert):
+                continue
+            values = _equal_values(rule, alert)
+            keys.append((rule.path, values, False))
+            if not _matches(rule.source, alert):
+                keys.append((rule.path, values, True))  # sources that match both sides
+        return keys
+
     def inhibited_by(
         self, labels: Mapping[str, object], firing: Sequence[Mapping[str, object]]
     ) -> Optional[Inhibition]:
@@ -396,6 +416,10 @@ class Inhibitor:
                     continue
                 return Inhibition(rule.path, src)
         return None
+
+
+def _equal_values(rule: _InhibitRule, labels: Mapping[str, str]) -> Tuple[str, ...]:
+    return tuple(labels.get(name, "") for name in rule.equal)
 
 
 # ── Behavioural diff of two route trees, for `amlint diff` ───────────

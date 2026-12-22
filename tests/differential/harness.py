@@ -1,6 +1,7 @@
 """
 Drive the real Alertmanager for the differential tests: amtool for routing and config
-validation, and an alertmanager process for inhibition. Plus the YAML both sides read.
+validation, and an alertmanager process for inhibition and notifications. Plus the YAML both
+sides read.
 """
 
 import json
@@ -10,11 +11,13 @@ import shutil
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 import yaml
@@ -154,13 +157,13 @@ def _free_port() -> int:
 class Alertmanager:
     """A throwaway alertmanager process: no clustering, storage in a temp directory."""
 
-    def __init__(self, path: str, config_path: str) -> None:
+    def __init__(self, path: str, config_path: str, *flags: str) -> None:
         self._dir = tempfile.mkdtemp(prefix="amlint-am-")
         self.url = f"http://127.0.0.1:{_free_port()}"
         self._log = open(os.path.join(self._dir, "log"), "w+")
         args = [path, f"--config.file={config_path}", f"--storage.path={self._dir}",
                 f"--web.listen-address={self.url[len('http://'):]}",
-                "--cluster.listen-address=", "--log.level=warn"]
+                "--cluster.listen-address=", "--log.level=warn", *flags]
         self._proc = subprocess.Popen(args, stdout=self._log, stderr=subprocess.STDOUT)
         restarts, deadline = list(RESTARTS), time.monotonic() + 15
         while True:
@@ -189,6 +192,14 @@ class Alertmanager:
 
     def post_alerts(self, alerts: Sequence[Labels]) -> None:
         self._request("POST", "/api/v2/alerts", [{"labels": dict(a)} for a in alerts])
+
+    def post(self, alerts: Sequence[dict]) -> None:
+        """Alerts as Prometheus sends them, with startsAt and endsAt."""
+        self._request("POST", "/api/v2/alerts", list(alerts))
+
+    def loaded_config(self) -> dict:
+        """The config with every default filled in."""
+        return yaml.safe_load(self._request("GET", "/api/v2/status")["config"]["original"])
 
     def alerts(self) -> List[dict]:
         return self._request("GET", "/api/v2/alerts")
@@ -230,3 +241,43 @@ class Alertmanager:
 
     def __exit__(self, *exc) -> None:
         self.close()
+
+
+# ── webhook receiver ─────────────────────────────────────────────────
+
+class Webhooks:
+    """A server on localhost that keeps the notifications Alertmanager sends to it, as (time,
+    URL path, payload). It answers after `delay` seconds, like a real receiver."""
+
+    def __init__(self, delay: float) -> None:
+        received = self.received = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                at = time.time()
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                received.append((at, self.path, json.loads(body)))
+                time.sleep(delay)
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        class Server(ThreadingHTTPServer):
+            daemon_threads = True
+            request_queue_size = 256  # many groups are flushed at the same moment
+
+            def handle_error(self, *args):  # Alertmanager hung up, as it does when it stops
+                pass
+
+        self._server = Server(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self._server.server_address[1]}"
+        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+
+    def __enter__(self) -> "Webhooks":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._server.shutdown()
+        self._server.server_close()

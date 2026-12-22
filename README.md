@@ -112,7 +112,7 @@ assistants can read [llms.txt](https://danikdanik2013.github.io/amlint/llms.txt)
 | Check whether an alert gets muted | `amlint route alertmanager.yml alertname=DiskFull --firing alertname=NodeDown` |
 | Write unit tests for routing | `amlint test alertmanager.yml tests.yml` |
 | See what a change does to routing | `amlint diff old.yml new.yml` |
-| See which alerts that really fired would go elsewhere | `amlint replay old.yml new.yml --prometheus http://prometheus:9090` |
+| See which alerts that really fired would go elsewhere, and how many notifications you'd get | `amlint replay old.yml new.yml --prometheus http://prometheus:9090` |
 | Look at the route tree | `amlint tree alertmanager.yml` |
 | Draw the route tree as a Mermaid diagram | `amlint tree alertmanager.yml --format mermaid` |
 | Catch routes for alerts that don't exist | `amlint check alertmanager.yml --rules 'rules/*.yml'` |
@@ -188,11 +188,11 @@ example `team=db, severity=critical: pagerduty-db → slack-db`.
 
 ### Can I trust the simulation?
 
-amlint simulates routing and inhibition in Python. To prove it behaves like the real
+amlint simulates routing, inhibition and notifications in Python. To prove it behaves like the real
 thing, a [CI job](https://danikdanik2013.github.io/amlint/fidelity/) generates thousands of
 configs and alerts and runs them through `amtool` and a running Alertmanager, **v0.33.1,
-v0.34.2 and v0.35.1**. It checks that both give the same receivers, the same inhibitions
-and reject the same configs. The few known differences are listed on that page.
+v0.34.2 and v0.35.1**. It checks that both give the same receivers, inhibitions and
+notifications, and reject the same configs. The few known differences are listed on that page.
 
 ## Use it in CI
 
