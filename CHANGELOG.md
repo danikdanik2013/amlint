@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Added
+- `amlint replay old.yml new.yml --prometheus http://prometheus:9090 --days 30` runs the alerts
+  that really fired through both configs and lists the ones that would lose or gain a
+  receiver, with the reason: the route, an inhibition by another alert that fired at the time,
+  a time interval, or a receiver without integrations. It exits `1` if an alert loses a
+  receiver. `--export` saves the history to a file and `--history` replays from it, for CI
+  that can't reach Prometheus. The docs list
+  [what it can't see](https://danikdanik2013.github.io/amlint/usage/#replay-limits), such as
+  `external_labels` and past silences. It doesn't count notifications yet.
+
 ### Fixed
 - Editor docs: Cursor, VSCodium and Gitpod get the VS Code extension from
   [Open VSX](https://open-vsx.org/extension/dpyly/amlint). The docs still said it wasn't

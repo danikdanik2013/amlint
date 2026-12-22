@@ -11,6 +11,7 @@ amlint check alertmanager.yml                                # find mistakes
 amlint route alertmanager.yml team=infra severity=critical   # where does this alert go?
 amlint test alertmanager.yml routing-tests.yml               # run your routing tests
 amlint diff main.yml alertmanager.yml                        # what does this change break or reroute?
+amlint replay main.yml alertmanager.yml --prometheus http://prometheus:9090   # and for the alerts that really fired?
 ```
 
 | Command | Use it to |
@@ -20,6 +21,7 @@ amlint diff main.yml alertmanager.yml                        # what does this ch
 | [`route`](#route) | see where an alert with given labels goes |
 | [`test`](#test) | run routing unit tests from a file |
 | [`diff`](#diff) | compare two configs: new and fixed findings, and alerts that now go elsewhere |
+| [`replay`](#replay) | see which alerts that really fired would reach other receivers under a new config |
 | [`fix`](#fix) | rewrite deprecated syntax (`match:`, `source_match:`, ...) in place |
 | [`list`](#list), [`explain`](#explain) | see every check, or read about one |
 | [`init`](#init) | print a minimal valid config to start from |
@@ -755,6 +757,127 @@ flowchart LR
 The [GitHub Action](github-action.md#routing-diff-as-a-pr-comment) posts this report as a PR
 comment and keeps it up to date.
 
+## Replay the alerts that really fired { #replay }
+
+`diff` shows which alerts *could* go somewhere else. `replay` shows which ones *would have*:
+it takes the alerts that fired in the last 30 days from Prometheus and sends each one through
+both configs, old first.
+
+```bash
+amlint replay main.yml alertmanager.yml --prometheus http://prometheus:9090 --days 30
+```
+
+```
+  10 alerts fired from 2026-11-22 19:30 to 2026-12-22 19:30 UTC, the first at 2026-11-23 19:30
+
+───── Alerts that lose a receiver ──────
+
+  DiskFilling  severity=warning, team=infra  ·  2 alerts
+    - infra-slack  muted by weekends
+    nobody gets it when it fires
+    latest at 2026-12-19 22:05 UTC, instance=web-4
+
+  ReplicationLag  instance=db-2, severity=warning, team=db  ·  1 alert
+    - db-slack  inhibited by inhibit_rules[0] (alertmanager.yml:18:5) while alertname=NodeDown, instance=db-2, severity=critical, team=infra fires
+    nobody gets it when it fires
+    at 2026-12-09 11:05 UTC
+
+  PostgresDown  env=prod, severity=critical, team=db  ·  3 alerts
+    - db-pager
+    + db-slack
+    latest at 2026-12-20 03:12 UTC, instance=db-1
+
+────────────────────────────────────────
+  6 lose a receiver  ·  0 only gain one  ·  4 unchanged
+```
+
+Here the new config pages the database team only for `env="production"`, but the alerts say
+`env=prod`. Three real outages would have gone to Slack.
+
+- `-` is a receiver that no longer gets the alerts, `+` one that gets them now. The reason
+  follows when a route still leads there: the alert is inhibited, the route is muted, or the
+  receiver has no integration.
+- Alerts that lose a receiver come first, and among them those nobody gets any more.
+- Alerts with the same name and the same change are one entry. It shows the labels they have
+  in common, how many there were, and the latest one with its other labels.
+
+`replay` exits `1` if an alert **loses** a receiver, and `0` otherwise. Gaining one is fine.
+Use `--exit-zero` when a change moves alerts on purpose.
+
+**Options**
+
+| Flag | What it does |
+|------|--------------|
+| `--prometheus URL` | Read the alerts from this Prometheus. The address may have a path, as in `https://example.com/prometheus` |
+| `--history FILE` | Read the alerts from a file instead ([details](#replay-export)) |
+| `--days N` | How far back to look. The default is 30 |
+| `--step DURATION` | How often to look for firing alerts, such as `30s` or `5m`. The default is `1m` |
+| `--export FILE` | Also save the alerts to a file. Without configs, only save them |
+| `--format json` | JSON output. `text` is the default |
+| `--exit-zero` | Exit `0` even if an alert loses a receiver |
+| `--input-format`, `--matcher-strategy` | As for [`check`](#check) |
+
+`--format json` gives the `history` period, the number of `alerts`, how many are `losing` a
+receiver, only `gaining` one, or `unchanged`, and the `changes`. Each change has:
+
+- `alertname`, the common `labels`, and the `count` of alerts
+- the `lost` and `gained` receivers. For a lost one, `reason` says why the new config doesn't
+  deliver to it, and for a gained one, why the old config didn't: `not-routed`, `inhibited`,
+  `muted`, `inactive` (outside its `active_time_intervals`) or `no-integration`
+- `undelivered`: whether nobody gets these alerts any more when they fire
+- the latest alert as `example`, with its `old` and `new` receivers
+
+**How an alert is replayed**
+
+- The history is the `ALERTS{alertstate="firing"}` series, which Prometheus stores for every
+  alerting rule. `replay` only reads it, through `/api/v1/query_range`, in queries of a day or
+  less.
+- Each alert is judged at the moment it started firing. It is routed as in
+  [`route`](#route). The other alerts firing at that moment can
+  [inhibit](#inhibition) it, and mute and active time intervals are checked at that time.
+- An alert that stops and fires again counts as two.
+- A receiver without any integration, such as `null`, gets nothing, so no alert can lose it.
+- An empty old file means nothing was routed before, as in [`diff`](#diff).
+
+### Replay in CI without access to Prometheus { #replay-export }
+
+Save the history where Prometheus can be reached, for example in a nightly job:
+
+```bash
+amlint replay --prometheus http://prometheus:9090 --days 30 --export alerts.json
+```
+
+Then replay from the file, on any machine:
+
+```bash
+amlint replay main.yml alertmanager.yml --history alerts.json
+```
+
+!!! warning "The file holds production data"
+    `alerts.json` has the labels of every alert that fired, with their values: host names,
+    namespaces, customer names, whatever your rules put there. Keep it as private as
+    Prometheus itself. Don't commit it to a public repository or upload it as a public build
+    artifact. The address of Prometheus is not in it.
+
+### What replay can't see { #replay-limits }
+
+- **`external_labels` and `alert_relabel_configs`.** Prometheus applies both when it sends an
+  alert, so `ALERTS` doesn't have them. If your routes match on an external label such as
+  `cluster`, replay treats it as missing.
+- **Alerts shorter than the step.** An alert that started and stopped between two looks isn't
+  counted, and one that paused for less than a step counts once. Use a smaller `--step`.
+- **Silences.** Past silences aren't replayed: an alert somebody had silenced counts as
+  delivered.
+- **What happens after an alert starts firing.** When an inhibition or a mute interval ends
+  while the alert still fires, Alertmanager notifies then. Replay still shows it as
+  held back. An alert that was already firing when the history starts is judged at that time.
+- **How many notifications you get.** Grouping, `group_wait`, `group_interval` and
+  `repeat_interval` aren't simulated.
+- **More than Prometheus keeps.** Its default retention is 15 days. The first line of the
+  output shows when the first alert was seen.
+- **A Prometheus that asks for a login.** There is no option for a password or a token yet.
+  Use a port-forward, or export where no login is needed.
+
 ## Run amlint in CI { #ci-integration }
 
 The [GitHub Action](github-action.md) does all of this for GitHub with a few inputs. To run
@@ -786,6 +909,7 @@ use `--exit-zero` instead.
 |---------|-----|-----|-----|
 | `check` | No ERROR findings (WARN and INFO pass unless `--strict`) | An ERROR finding, or a WARN with `--strict` | Input can't be read (see below) |
 | `diff` | No new findings | A new finding | Input can't be read |
+| `replay` | No alert loses a receiver | An alert loses a receiver | Input can't be read, a config can't be simulated, or there is no alert history |
 | `test` | Every case passes and coverage meets `--fail-under` | A case fails, or coverage is below `--fail-under` | Input can't be read, the config can't be simulated, or the tests file isn't a list of cases |
 | `route` | The alert was routed, delivered or not | — | Input can't be read, the config can't be simulated, or a label isn't `label=value` |
 | `tree` | Always, findings or not | — | No root route, or input can't be read |

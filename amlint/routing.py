@@ -368,16 +368,24 @@ class Inhibitor:
                 _string_list(equal),
             ))
 
+    def can_inhibit(self, labels: Mapping[str, object]) -> bool:
+        """Whether a firing alert with these labels is a source of any rule. The others never
+        inhibit anything, so inhibited_by gives the same answer without them."""
+        alert = _labels(labels)
+        return any(_matches(rule.source, alert) for rule in self._rules)
+
     def inhibited_by(
         self, labels: Mapping[str, object], firing: Sequence[Mapping[str, object]]
     ) -> Optional[Inhibition]:
         """Why an alert with these labels is inhibited while the `firing` alerts fire, or None
         if it isn't. Checks every rule in order and, per rule, the firing alerts in order."""
         alert = _labels(labels)
-        sources = [_labels(a) for a in firing]
+        sources = None
         for rule in self._rules:
             if not _matches(rule.target, alert):
                 continue
+            if sources is None:
+                sources = [_labels(a) for a in firing]
             two_sided = _matches(rule.source, alert)
             for src in sources:
                 if not _matches(rule.source, src):
