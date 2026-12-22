@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+- Editor docs: Cursor, VSCodium and Gitpod get the VS Code extension from
+  [Open VSX](https://open-vsx.org/extension/dpyly/amlint). The docs still said it wasn't
+  there and sent you to a `.vsix` from a workflow run.
+
 ## [0.8.6] - 2026-12-22
 
 ### Changed

@@ -121,9 +121,9 @@ code --install-extension dpyly.amlint
 ```
 
 **Cursor, VSCodium and Gitpod** install extensions from [Open VSX](https://open-vsx.org)
-instead of the Marketplace. Until amlint is published there, install the `.vsix` from the
-latest run of the `VS Code extension` workflow (its `amlint-vscode` artifact):
-`cursor --install-extension amlint-<version>.vsix`, or `codium --install-extension ...`.
+instead of the Marketplace, and [amlint is there too](https://open-vsx.org/extension/dpyly/amlint).
+Search for "amlint" in the Extensions view, or run `codium --install-extension dpyly.amlint`
+(in Cursor, `cursor --install-extension dpyly.amlint`).
 
 Then open an `alertmanager.yml`. The extension runs the amlint you installed, so new
 checks come with `pip install -U amlint`, not with an extension update. Settings:
