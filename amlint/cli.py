@@ -44,6 +44,7 @@ from .linter import (
     INFO,
     WARN,
     _dict_items,
+    _parse_duration,
     _scalar,
     _split_matchers,
     _unquote,
@@ -1114,6 +1115,210 @@ def _cmd_diff(args):
     return 1 if added else 0
 
 
+def _replay_side(cfg: dict, which: str, path: str):
+    """The config, ready to replay alerts through, or None after printing why it can't be."""
+    from .replay import Side
+    try:
+        side = Side(cfg)
+    except RoutingError as e:
+        err_console.print(f"[red]Cannot replay the {which} config[/red] "
+                          f"({escape(_display(path))}): {escape(str(e))}", soft_wrap=True)
+        return None
+    if side.local_time:
+        err_console.print(f"[yellow]note:[/yellow] {escape(_display(path))}: location: Local is "
+                          f"read as this machine's time zone, which may not be Alertmanager's",
+                          soft_wrap=True)
+    return side
+
+
+def _read_history(args):
+    """The alerts that fired, from Prometheus or a file; None after printing why not."""
+    from .history import HistoryError, fetch, parse
+    if args.history:
+        try:
+            with open(args.history, encoding="utf-8") as f:
+                return parse(f.read())
+        except (OSError, UnicodeDecodeError, HistoryError) as e:
+            why = e.strerror if isinstance(e, OSError) else str(e)
+            err_console.print(f"[red]Cannot read the alert history[/red] "
+                              f"({escape(args.history)}): {escape(str(why))}", soft_wrap=True)
+            return None
+    days = args.days or _REPLAY_DAYS
+    try:
+        with err_console.status("Reading the alert history from Prometheus") as status:
+            history, warnings = fetch(
+                args.prometheus, days, args.step or _REPLAY_STEP,
+                progress=lambda done, total: status.update(
+                    f"Reading the alert history from Prometheus: {done} of {total} queries done"))
+    except HistoryError as e:
+        err_console.print(f"[red]No alert history:[/red] {escape(str(e))}", soft_wrap=True)
+        return None
+    for warning in warnings:
+        err_console.print(f"[yellow]warning:[/yellow] from Prometheus: {escape(warning)}",
+                          soft_wrap=True)
+    return history
+
+
+def _missed_json(missed, loaded) -> dict:
+    out = {"receiver": missed.receiver, "reason": missed.reason}
+    if missed.intervals:
+        out["time_intervals"] = list(missed.intervals)
+    if missed.rule:
+        line, col = loaded.locate(missed.rule)
+        out["inhibited_by"] = {"rule": missed.rule, "line": line, "column": col,
+                               "source": missed.source}
+    return out
+
+
+def _replay_json(result, history, old, new) -> dict:
+    from .history import format_time
+
+    def outcome(o, loaded):
+        return {"receivers": o.receivers, "missed": [_missed_json(m, loaded) for m in o.missed]}
+
+    return {
+        "history": {"start": format_time(history.start), "end": format_time(history.end),
+                    "step": history.step, "first_alert": format_time(history.alerts[0].start)},
+        "alerts": result.alerts,
+        "losing": result.losing,
+        "gaining": result.gaining,
+        "unchanged": result.unchanged,
+        "changes": [{
+            "alertname": c.alertname,
+            "labels": c.labels,
+            "count": c.count,
+            "lost": [_missed_json(m, new) for m in c.lost],
+            "gained": [_missed_json(m, old) for m in c.gained],
+            "undelivered": c.undelivered,
+            "example": {"labels": c.example.labels, "start": format_time(c.example.start),
+                        "end": format_time(c.example.end)},
+            "old": outcome(c.old, old),
+            "new": outcome(c.new, new),
+        } for c in result.changes],
+    }
+
+
+def _missed_text(missed, loaded, path) -> str:
+    """Why a receiver doesn't get an alert, in a few words; empty when no route leads there."""
+    from . import replay
+    names = ", ".join(missed.intervals)
+    if missed.reason == replay.INHIBITED:
+        line, col = loaded.locate(missed.rule)
+        return (f"inhibited by {missed.rule} ({_display(path)}:{line}:{col}) while "
+                f"{_format_labels(missed.source)} fires")
+    return {
+        replay.MUTED: f"muted by {names}",
+        replay.INACTIVE: f"outside {names}",
+        replay.NO_INTEGRATION: "has no integration",
+    }.get(missed.reason, "")
+
+
+def _print_replay(result, history, old, new, args) -> None:
+    from .history import format_time
+
+    def when(at) -> str:
+        return format_time(at)[:16].replace("T", " ")
+
+    def alerts(n) -> str:
+        return f"{n} alert{'s' if n != 1 else ''}"
+
+    console.print(f"\n  {alerts(result.alerts)} fired from {when(history.start)} to "
+                  f"{when(history.end)} UTC, the first at {when(history.alerts[0].start)}\n",
+                  soft_wrap=True)
+    if not result.changes:
+        console.print("  [bold green]✓[/bold green]  Every alert reaches the same receivers.\n")
+        return
+    for title, changes in (("Alerts that lose a receiver", [c for c in result.changes if c.lost]),
+                           ("Other changes", [c for c in result.changes if not c.lost])):
+        if not changes:
+            continue
+        console.print(Rule(f"[bold]{title}[/bold]", style="dim"))
+        console.print()
+        for c in changes:
+            name = c.alertname or "(no alertname)"
+            shared = f"  {_format_labels(c.labels)}" if c.labels else ""
+            console.print(f"  [bold]{escape(name)}[/bold]{escape(shared)}"
+                          f"  [dim]·[/dim]  {alerts(c.count)}", soft_wrap=True)
+            for m in c.lost:
+                why = _missed_text(m, new, args.new)
+                console.print(f"    [red]- {escape(m.receiver)}[/red]"
+                              + (f"  [dim]{escape(why)}[/dim]" if why else ""), soft_wrap=True)
+            for m in c.gained:
+                why = _missed_text(m, old, args.old)
+                console.print(f"    [green]+ {escape(m.receiver)}[/green]"
+                              + (f"  [dim]before: {escape(why)}[/dim]" if why else ""),
+                              soft_wrap=True)
+            if c.undelivered:
+                lost = {m.receiver for m in c.lost}
+                routed = "; ".join(f"{m.receiver} {_missed_text(m, new, args.new)}"
+                                   for m in c.new.missed if m.receiver not in lost)
+                console.print("    [bold red]nobody gets it when it fires[/bold red]"
+                              + (f"  [dim]{escape(routed)}[/dim]" if routed else ""),
+                              soft_wrap=True)
+            other = {k: v for k, v in c.example.labels.items()
+                     if k != "alertname" and k not in c.labels}
+            example = when(c.example.start) + " UTC" + (f", {_format_labels(other)}"
+                                                        if other else "")
+            console.print(f"    [dim]{'at' if c.count == 1 else 'latest at'} "
+                          f"{escape(example)}[/dim]", soft_wrap=True)
+            console.print()
+    console.print(Rule(style="dim"))
+    console.print(f"  [red]{result.losing} lose a receiver[/red]"
+                  f"  ·  [green]{result.gaining} only gain one[/green]"
+                  f"  ·  {result.unchanged} unchanged\n")
+
+
+def _cmd_replay(args) -> int:
+    problem = None
+    if args.history and args.export:
+        problem = "--export writes what --prometheus returns, so it doesn't go with --history"
+    elif args.history and (args.days or args.step):
+        problem = "--days and --step go with --prometheus: a file has its own period and step"
+    elif args.old and not args.new:
+        problem = "give two configs, the old one first"
+    elif not args.old and not args.export:
+        problem = "give the old and the new config, or --export to only save the history"
+    if problem:
+        err_console.print(f"[red]Cannot replay:[/red] {escape(problem)}", soft_wrap=True)
+        return 2
+
+    old = new = None
+    if args.old:
+        old, new = (_load_input(path, _read(path), **_input_options(args))
+                    for path in (args.old, args.new))
+        # as in diff, an empty old file means nothing was routed before
+        old_side = _replay_side(old.cfg or {"route": {}}, "old", args.old)
+        new_side = _replay_side(new.cfg, "new", args.new)
+        if old_side is None or new_side is None:
+            return 2
+
+    history = _read_history(args)
+    if history is None:
+        return 2
+    if args.export:
+        from .history import dump
+        try:
+            with open(args.export, "w", encoding="utf-8") as f:
+                dump(history, f)
+        except OSError as e:
+            err_console.print(f"[red]Cannot write the alert history[/red] "
+                              f"({escape(args.export)}): {escape(str(e.strerror))}", soft_wrap=True)
+            return 2
+        count = len(history.alerts)
+        err_console.print(f"Wrote {count} alert{'s' if count != 1 else ''} to "
+                          f"{escape(args.export)}", soft_wrap=True)
+    if old is None:
+        return 0
+
+    from .replay import replay
+    result = replay(history, old_side, new_side)
+    if args.format == "json":
+        print(json.dumps(_replay_json(result, history, old, new), ensure_ascii=False, indent=2))
+    else:
+        _print_replay(result, history, old, new, args)
+    return 1 if result.losing and not args.exit_zero else 0
+
+
 def _cmd_list():
     from .explains import ALSO_CAUGHT_BY_AMTOOL, EXPLAINS
     level_order = {ERROR: 0, WARN: 1, INFO: 2}
@@ -1206,6 +1411,24 @@ def _percentage(value: str) -> float:
     return percent
 
 
+_REPLAY_DAYS = 30
+_REPLAY_STEP = 60
+
+
+def _days(value: str) -> int:
+    if not value.isdecimal() or not 0 < int(value) <= 3650:
+        raise argparse.ArgumentTypeError(f"expected a number of days, got {value!r}")
+    return int(value)
+
+
+def _step(value: str) -> int:
+    seconds = _parse_duration(value)
+    if not seconds or seconds != int(seconds):
+        raise argparse.ArgumentTypeError(
+            f"expected a duration of whole seconds, such as 30s or 5m, got {value!r}")
+    return int(seconds)
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(
         prog="amlint",
@@ -1256,6 +1479,30 @@ def main(argv=None):
                     help="consider only findings with these codes")
     pd.add_argument("--no-routing", action="store_true", dest="no_routing",
                     help="skip the routing comparison (label sets routed differently)")
+
+    prp = sub.add_parser("replay", parents=[inputs],
+                         help="show which alerts that really fired would reach other receivers",
+                         description="Runs the alerts that fired, from Prometheus or a file, "
+                                     "through two configs, and shows the ones that lose or gain "
+                                     "a receiver. Exits 1 if an alert loses one.")
+    prp.add_argument("old", nargs="?", help="baseline config")
+    prp.add_argument("new", nargs="?", help="updated config")
+    where = prp.add_mutually_exclusive_group(required=True)
+    where.add_argument("--prometheus", metavar="URL",
+                       help="read the alerts from this Prometheus, e.g. http://prometheus:9090")
+    where.add_argument("--history", metavar="FILE",
+                       help="read the alerts from a file written by --export")
+    prp.add_argument("--days", type=_days, metavar="N",
+                     help=f"how many days back to read (default: {_REPLAY_DAYS})")
+    prp.add_argument("--step", type=_step, metavar="DURATION",
+                     help="how often to look for firing alerts; shorter ones can be missed "
+                          "(default: 1m)")
+    prp.add_argument("--export", metavar="FILE",
+                     help="also save the alerts to this file, for --history; without configs, "
+                          "only save them")
+    prp.add_argument("--format", choices=["text", "json"], default="text")
+    prp.add_argument("--exit-zero", action="store_true", dest="exit_zero",
+                     help="exit 0 even if an alert loses a receiver")
 
     pt = sub.add_parser("tree", parents=[inputs],
                         help="print route tree with matchers, receivers, and issues")
@@ -1317,6 +1564,8 @@ def main(argv=None):
         return _cmd_check(args)
     if args.cmd == "diff":
         return _cmd_diff(args)
+    if args.cmd == "replay":
+        return _cmd_replay(args)
     if args.cmd == "tree":
         return _cmd_tree(args)
     if args.cmd == "route":

@@ -1,5 +1,6 @@
 """Alertmanager time intervals: read and validated the way timeinterval.go does it in
-Alertmanager 0.35, and evaluated day by day to tell when an interval is active.
+Alertmanager 0.35, and evaluated for one moment, or day by day, to tell when an interval is
+active.
 
 An interval is a list of entries; it is active when any entry is. An entry is active when
 each field it sets matches (an entry with no fields always is). Fields are lists of
@@ -10,6 +11,7 @@ friday:monday is Friday to Monday.
 import calendar
 import datetime
 import re
+from functools import lru_cache
 from typing import Dict, List, NamedTuple, Optional, Tuple
 
 Range = Tuple[int, int]  # inclusive, except times: [start, end) in minutes of the day
@@ -272,6 +274,33 @@ def minutes_on(e: Entry, day: datetime.date) -> List[Range]:
     if e.times is None:
         return [(0, DAY)]
     return list(e.times)
+
+
+@lru_cache(maxsize=None)
+def zone(location: Optional[str]) -> Optional[datetime.tzinfo]:
+    """The time zone an entry is read in, for datetime.astimezone: UTC when it names none, and
+    None (this machine's) for "Local". IntervalError if it can't be loaded."""
+    if location in (None, "", "UTC"):
+        return datetime.timezone.utc
+    if location == "Local":
+        return None
+    try:
+        import zoneinfo
+        return zoneinfo.ZoneInfo(location)
+    except Exception:  # an unknown name, or no time zone database on this machine
+        raise IntervalError(f"can't load the time zone {location} (on a machine without a time "
+                            f"zone database, run `pip install tzdata`)", "location") from None
+
+
+def active_at(entries: List[Entry], when: datetime.datetime) -> bool:
+    """Whether the interval is active at `when`, which must be aware: ContainsTime in
+    timeinterval.go, for any entry."""
+    for e in entries:
+        local = when.astimezone(zone(e.location))
+        minute = local.hour * 60 + local.minute
+        if any(begin <= minute < end for begin, end in minutes_on(e, local.date())):
+            return True
+    return False
 
 
 def days(entries: List[Entry], today: datetime.date) -> List[datetime.date]:

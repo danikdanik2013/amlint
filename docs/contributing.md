@@ -21,11 +21,12 @@ CI runs these on Python 3.9 to 3.15:
 
 ```bash
 ruff check amlint/
-pytest test_linter.py test_formats.py test_lsp.py -v
+pytest test_linter.py test_formats.py test_lsp.py test_replay.py -v
 ```
 
 - `test_linter.py` covers the checks and the CLI.
 - `test_formats.py` covers the input formats on the [Kubernetes & Mimir](kubernetes.md) page.
+- `test_replay.py` covers `amlint replay`, with a fake Prometheus on localhost.
 - Add `--cov=amlint` for coverage.
 
 ## Add a check { #how-to-add-a-new-check }
@@ -105,7 +106,7 @@ section by that heading.
 
 - One check or one fix per pull request is easiest to review.
 - Include a test that fails without your change and passes with it.
-- `ruff check amlint/` and `pytest test_linter.py test_formats.py test_lsp.py` pass.
+- `ruff check amlint/` and `pytest test_linter.py test_formats.py test_lsp.py test_replay.py` pass.
 - For a new check, add its docs (step 5 above).
 - Add a line to `CHANGELOG.md` under `## [Unreleased]`.
 - If you changed the docs, `mkdocs build --strict` passes (`pip install mkdocs-material`).

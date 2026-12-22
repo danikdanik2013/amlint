@@ -2262,6 +2262,17 @@ def test_inhibitor_rejects_rules_it_cannot_simulate(rule, message):
         Inhibitor([rule])
 
 
+def test_only_alerts_that_can_inhibit_matter():
+    from amlint.routing import Inhibitor
+    inhibitor = Inhibitor([_NODE_DOWN, {"source_matchers": ['severity="critical"', 'env=""'],
+                                        "target_matchers": ['severity="warning"']}])
+    assert inhibitor.can_inhibit({"alertname": "NodeDown"})
+    assert inhibitor.can_inhibit({"severity": "critical"})
+    assert not inhibitor.can_inhibit({"severity": "critical", "env": "dev"})
+    assert not inhibitor.can_inhibit({"alertname": "DiskFull", "severity": "warning"})
+    assert not Inhibitor(None).can_inhibit({"alertname": "NodeDown"})
+
+
 # ── inhibition in amlint route / amlint test (CLI) ───────────────────
 
 INHIBIT_CONFIG = """\
@@ -5134,6 +5145,41 @@ def test_wrapped_weekdays_with_other_fields(today):
     cfg = _intervals({"x": [dict(entry, days_of_month=["24:26"])]},
                      db={"active_time_intervals": ["x"]})
     assert _by("time-interval-never-active", cfg) == {}
+
+
+@pytest.mark.parametrize("entry,when,active", [
+    ({}, "2026-12-20 00:00", True),
+    ({"times": []}, "2026-12-20 00:00", False),
+    ({"times": [{"start_time": "09:00", "end_time": "17:00"}]}, "2026-12-20 08:59", False),
+    ({"times": [{"start_time": "09:00", "end_time": "17:00"}]}, "2026-12-20 09:00", True),
+    ({"times": [{"start_time": "09:00", "end_time": "17:00"}]}, "2026-12-20 17:00", False),
+    ({"times": [{"start_time": "17:00", "end_time": "24:00"}]}, "2026-12-20 23:59", True),
+    # without a location, times and days are UTC; with one, the day changes there
+    ({"weekdays": ["monday"]}, "2026-12-20 22:30", False),
+    ({"weekdays": ["monday"], "location": "Europe/Kyiv"}, "2026-12-20 22:30", True),
+    ({"weekdays": ["monday"], "location": "America/New_York"}, "2026-12-22 04:59", True),
+    ({"weekdays": ["monday"], "location": "America/New_York"}, "2026-12-22 05:00", False),
+    ({"days_of_month": ["-1"], "months": ["12"], "location": "UTC"}, "2026-12-31 12:00", True),
+])
+def test_interval_active_at_a_moment(entry, when, active):
+    """TimeInterval.ContainsTime, which Alertmanager calls with the time in UTC."""
+    import datetime
+    import zoneinfo
+
+    from amlint.timeintervals import active_at, parse_entry
+    if entry.get("location", "UTC") != "UTC" and not zoneinfo.available_timezones():
+        pytest.skip("no time zone database")
+    moment = datetime.datetime.strptime(when + "+0000", "%Y-%m-%d %H:%M%z")
+    entries = [parse_entry(entry)]
+    assert active_at(entries, moment) == active
+    assert active_at([parse_entry({"years": ["2000"]})] + entries, moment) == active
+    assert not active_at([], moment)
+
+
+def test_time_zone_that_cannot_be_loaded():
+    from amlint.timeintervals import IntervalError, zone
+    with pytest.raises(IntervalError, match="can't load the time zone Mars/Olympus"):
+        zone("Mars/Olympus")
 
 
 def test_bad_time_interval_names_and_location_hint():

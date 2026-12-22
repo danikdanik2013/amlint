@@ -19,11 +19,12 @@ newer syntax or add dependencies casually.
 
 | Path | What lives there |
 |---|---|
-| `amlint/cli.py` | argparse CLI: `check`, `diff`, `tree`, `route`, `test`, `init`, `list`, `explain`, `lsp`, and the output formats |
+| `amlint/cli.py` | argparse CLI: `check`, `diff`, `replay`, `tree`, `route`, `test`, `init`, `list`, `explain`, `lsp`, and the output formats |
 | `amlint/linter.py` | every check (`check_*` functions) and `lint()`, which runs them |
 | `amlint/explains.py` | `amlint explain` text per check code, `ALSO_CAUGHT_BY_AMTOOL`, and each check's docs page (`_DOCS_PAGES`) |
 | `amlint/lsp.py` | `amlint lsp`: the language server (diagnostics, hover on routes, quick fixes), standard library only |
 | `amlint/routing.py` | the Alertmanager routing and inhibition simulation behind `route`, `test` and `diff` |
+| `amlint/history.py`, `amlint/replay.py` | `amlint replay`: the alerts that fired, from Prometheus' HTTP API or an exported file, and who gets each under two configs |
 | `amlint/implication.py` | matcher implication for `shadowed-route` |
 | `amlint/formats.py` | input formats: Secret, ConfigMap, Helm values, Mimir/Cortex, AlertmanagerConfig |
 | `amlint/grafana.py` | Grafana Alerting provisioning files, exports and Alertmanager config, read as a config |
@@ -33,7 +34,7 @@ newer syntax or add dependencies casually.
 | `amlint/fixes.py` | `amlint fix` and the editor's rewrites, checked by reading the result back |
 | `amlint/source.py` | maps findings to `file:line:col`; inline `# amlint: disable=` comments |
 | `amlint/goyaml.py` | YAML parsed the way Alertmanager (Go yaml.v2) parses it |
-| `test_linter.py`, `test_formats.py`, `test_lsp.py` | the main test suites; `test_lsp.py` drives `amlint lsp` over stdio |
+| `test_linter.py`, `test_formats.py`, `test_lsp.py`, `test_replay.py` | the main test suites; `test_lsp.py` drives `amlint lsp` over stdio, `test_replay.py` runs a fake Prometheus on localhost |
 | `tests/differential/` | tests against a real `amtool` and `alertmanager` (`scripts/differential.sh`) |
 | `docs/` | MkDocs site; `docs/checks/*.md` documents every check |
 | `playground/`, `docs/playground/` | browser playground (Pyodide) |
@@ -46,7 +47,7 @@ newer syntax or add dependencies casually.
 
 ```bash
 pip install -e ".[dev]"
-pytest test_linter.py test_formats.py test_lsp.py -q    # what CI runs
+pytest test_linter.py test_formats.py test_lsp.py test_replay.py -q    # what CI runs
 ruff check .                                # lint; line length 100
 scripts/differential.sh                     # optional: compare with real Alertmanager
 ```
