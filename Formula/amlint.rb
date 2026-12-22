@@ -3,8 +3,8 @@ class Amlint < Formula
 
   desc "Semantic linter for Prometheus Alertmanager configs"
   homepage "https://github.com/danikdanik2013/amlint"
-  url "https://files.pythonhosted.org/packages/1e/25/a12914609a8571054cac46265ee4d2845631006717dcc0f56903f3880dfc/amlint-0.8.5.tar.gz"
-  sha256 "7a5bcf53a45e40f220768a733b63aa2b21e99860e64089da37bd81bbd9413086"
+  url "https://files.pythonhosted.org/packages/c4/ae/e744dbe3ebd9903896b587f4adcb510cc2d7da83d01a4ce971886bbc3425/amlint-0.8.6.tar.gz"
+  sha256 "3ba1e29c8e29a053ff8079d5b7332dbf69d475a756dd4b32501e18edac318522"
   license "MIT"
 
   depends_on "libyaml"
