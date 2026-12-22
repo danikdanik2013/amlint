@@ -480,6 +480,37 @@ def test_v1alpha1_regex_matcher_and_value_escaping():
     assert loaded.cfg["inhibit_rules"][0]["source_matchers"][0] == r'msg="say \"hi\"\\back"'
 
 
+@pytest.mark.parametrize("field,problem", [
+    ("weekdays: ['friday:monday']", "start day cannot be before end day"),
+    ("months: ['1:13']", "13 is not a valid month: out of range"),
+])
+def test_the_operator_validates_time_intervals_itself(field, problem):
+    """It still refuses weekday ranges that wrap around (v0.96), which Alertmanager 0.35
+    reads, so those are errors in a resource and not in the base config next to it."""
+    from amlint.linter import lint
+    base = """
+        apiVersion: v1
+        kind: Secret
+        metadata: {name: alertmanager-main, namespace: monitoring}
+        stringData:
+          alertmanager.yaml: |
+            route: {receiver: a}
+            receivers: [{name: a}]
+            time_intervals: [{name: w, time_intervals: [{weekdays: ['friday:monday']}]}]
+    """
+    text = doc(base) + "---" + cr(f"""
+        muteTimeIntervals:
+          - name: w
+            timeIntervals: [{{{field}}}]
+    """)
+    loaded = load_input(text)
+    assert [ti["name"] for ti in loaded.cfg["time_intervals"]] == ["w", "team-a/payments/w"]
+    [found] = [f for f in lint(loaded.cfg) if f.code == "bad-time-interval"]
+    assert found.where.startswith("time_intervals[1].time_intervals[0].")
+    assert found.msg == (f"Time interval 'team-a/payments/w': {problem}. The Prometheus "
+                         f"operator rejects this AlertmanagerConfig.")
+
+
 def test_zero_intervals_are_dropped_like_the_operator_does():
     loaded = load(_CR.replace("receiver: slack\n", "receiver: slack\n    groupInterval: 0s\n"
                               "    repeatInterval: 0s\n    groupWait: 0s\n", 1))
@@ -1116,6 +1147,33 @@ def test_grafana_provisioning_upserts(tmp_path, capsys):
                                              "time_intervals": [{"weekdays": ["sunday"]}]}]
 
 
+@pytest.mark.parametrize("fmt", ["provisioning", "config", "api"])
+def test_grafana_time_intervals(tmp_path, capsys, fmt):
+    """Grafana's fork of Alertmanager 0.27 refuses weekday ranges that wrap around, and
+    loads month numbers outside 1 to 12, which then never match."""
+    timing = {"name": "n", "time_intervals": [{"weekdays": ["friday:monday"]}]}
+    route = {"receiver": "a", "routes": [{"receiver": "a", "object_matchers": [["x", "=", "y"]],
+                                          "mute_time_intervals": ["n"]}]}
+    email = {"uid": "u", "type": "email", "settings": {"addresses": "a@b.c"}}
+    if fmt == "provisioning":
+        data = {"apiVersion": 1, "policies": [route], "muteTimes": [timing],
+                "contactPoints": [{"name": "a", "receivers": [email]}]}
+    else:
+        data = {"route": route, "time_intervals": [timing],
+                "receivers": [{"name": "a", "grafana_managed_receiver_configs": [email]}]}
+        if fmt == "api":
+            data = {"alertmanager_config": data, "template_files": {}}
+    path = write(tmp_path, json.dumps(data))
+    _, [found], _ = check(capsys, path)
+    assert found["code"] == "bad-time-interval"
+    assert found["message"] == ("Time interval 'n': start day cannot be before end day. "
+                                "Grafana refuses to load this config.")
+    timing["time_intervals"] = [{"months": ["13"]}]
+    _, [found], _ = check(capsys, write(tmp_path, json.dumps(data)))
+    assert found["code"] == "time-interval-never-active"
+    assert "its months: are not between 1 and 12" in found["message"]
+
+
 def test_grafana_orgs(capsys, tmp_path):
     path = write(tmp_path, """
         policies:
@@ -1219,6 +1277,7 @@ def test_grafana_templates(tmp_path, capsys):
     for old, new, code in [
         ("ops.title\" . }} {{", "ops.titel\" . }} {{", "undefined-template"),
         ("{{ .ValueString }}", "{{ .Labels.x | humanizeDuration }}", "bad-template"),
+        ("{{ .ValueString }}", '{{ .StartsAt | addDuration "1h" }}', "bad-template"),
         ("{{ .ValueString }}", "{{ end }}{{ .Labels.x }}{{ range .Alerts }}",
          "template-unknown-field"),
     ]:

@@ -5073,8 +5073,8 @@ def _by(code, cfg):
      "couldn't parse timestamp 8:00, invalid format"),
     ({"times": [{"start_time": "09:00"}]}, "times[0]",
      "both start and end times must be provided"),
-    ({"weekdays": ["friday:monday"]}, "weekdays[0]", "start day cannot be before end day"),
     ({"weekdays": ["1"]}, "weekdays[0]", "1 is not a valid weekday"),
+    ({"weekdays": ["friday:mon"]}, "weekdays[0]", "mon is not a valid weekday"),
     ({"days_of_month": ["0"]}, "days_of_month[0]",
      "0 is not a valid day of the month: out of range"),
     ({"days_of_month": ["-1:5"]}, "days_of_month[0]",
@@ -5082,6 +5082,7 @@ def _by(code, cfg):
     ({"days_of_month": ["-1:-5"]}, "days_of_month[0]", "end day -5 is always before start day -1"),
     ({"months": ["march:january"]}, "months[0]", "end month january is before start month march"),
     ({"months": ["marchh"]}, "months[0]", "marchh is not a valid month"),
+    ({"months": ["december:2"]}, "months[0]", "end month february is before start month december"),
     ({"years": ["2025:2020"]}, "years[0]", "end year 2020 is before start year 2025"),
     ({"location": "Europe/Kiyv"}, "location", "location 'Europe/Kiyv' is not in the time zone"),
 ])
@@ -5091,6 +5092,48 @@ def test_bad_time_interval(entry, where, message):
     assert list(found) == [f"time_intervals[0].time_intervals[0].{where}"]
     msg = found[f"time_intervals[0].time_intervals[0].{where}"]
     assert message in msg and "Alertmanager refuses to load this config" in msg
+
+
+@pytest.mark.parametrize("months,number", [("13", 13), ("0", 0), ("1:13", 13), ("-1:2", -1)])
+def test_months_outside_the_year(months, number):
+    """Alertmanager 0.35 refuses them (#5626); older ones load them."""
+    found = _by("bad-time-interval", _intervals({"x": [{"months": ["1:12", months]}]}))
+    assert found == {"time_intervals[0].time_intervals[0].months[1]":
+                     f"Time interval 'x': {number} is not a valid month: out of range. "
+                     f"Alertmanager 0.35 and later refuse to load this config."}
+
+
+@pytest.mark.parametrize("weekdays,active", [
+    # Sunday to Saturday, as WeekdayRange in timeinterval.go counts them
+    ("friday:monday", "SM...FS"), ("saturday:sunday", "S.....S"), ("Tuesday:MONDAY", "SMTWTFS"),
+    ("saturday:thursday", "SMTWT.S"), ("monday:sunday", "SMTWTFS"),
+    ("sunday:saturday", "SMTWTFS"), ("monday:friday", ".MTWTF."), ("wednesday", "...W..."),
+])
+def test_weekday_ranges_may_wrap(weekdays, active):
+    """Since Alertmanager 0.35 (#5579) friday:monday is Friday to Monday."""
+    import datetime
+
+    from amlint.timeintervals import always_active, ever_active, minutes_on, parse_entry
+    entry = {"weekdays": [weekdays], "times": [{"start_time": "09:00", "end_time": "17:00"}]}
+    assert _by("bad-time-interval", _intervals({"x": [entry]})) == {}
+    sunday = datetime.date(2026, 12, 20)
+    on = [minutes_on(parse_entry(entry), sunday + datetime.timedelta(days=n)) for n in range(7)]
+    assert on == [[(9 * 60, 17 * 60)] if c != "." else [] for c in active]
+    whole_days = [parse_entry({"weekdays": [weekdays]})]
+    assert ever_active(whole_days, sunday)
+    assert always_active(whole_days) == ("." not in active)
+    assert not always_active([parse_entry(entry)])
+
+
+def test_wrapped_weekdays_with_other_fields(today):
+    """The other fields still have to match: 13 to 16 October 2026 is Tuesday to Friday."""
+    entry = {"weekdays": ["saturday:monday"], "days_of_month": ["13:16"],
+             "months": ["october"], "years": ["2026"]}
+    cfg = _intervals({"x": [entry]}, db={"active_time_intervals": ["x"]})
+    assert "is never active" in _by("time-interval-never-active", cfg)["time_intervals[0]"]
+    cfg = _intervals({"x": [dict(entry, days_of_month=["24:26"])]},
+                     db={"active_time_intervals": ["x"]})
+    assert _by("time-interval-never-active", cfg) == {}
 
 
 def test_bad_time_interval_names_and_location_hint():
@@ -5109,6 +5152,7 @@ def test_bad_time_interval_names_and_location_hint():
     {"times": [{"start_time": "00:00", "end_time": "24:00"}], "location": "Local"},
     {"weekdays": ["Monday:Friday", "saturday"], "days_of_month": ["1:5", "-3:-1", "31"],
      "months": ["1:3", "december"], "years": ["2020:2030"], "location": "UTC"},
+    {"weekdays": ["friday:monday", "Saturday:SUNDAY"], "months": ["1:12"]},
     {},
 ])
 def test_good_time_intervals(entry):
@@ -5144,9 +5188,8 @@ def test_unquoted_times_are_text(tmp_path, capsys):
     ([{"days_of_month": ["30:31"], "months": ["february"]}],
      "the days_of_month it lists don't exist in its months"),
     ([{"weekdays": []}], "its weekdays: is an empty list"),
-    ([{"months": ["13"]}], "its months: are not between 1 and 12"),
     ([], "it has no time_intervals: entries"),
-    ([{"years": ["2020"]}, {"months": ["13"]}], "none of its entries matches"),
+    ([{"years": ["2020"]}, {"years": ["2021"]}], "none of its entries matches"),
 ])
 def test_time_interval_never_active(today, entries, reason):
     cfg = _intervals({"x": entries}, db={"active_time_intervals": ["x"]},
@@ -5174,6 +5217,12 @@ def test_time_interval_active_later_or_unused(today):
     ({"week": [{"weekdays": ["monday:friday"]}], "weekend": [{"weekdays": ["saturday"]},
                                                              {"weekdays": ["sunday"]}]},
      ["week", "weekend"], [], "its mute_time_intervals together cover every minute"),
+    ({"week": [{"weekdays": ["tuesday:thursday"]}], "weekend": [{"weekdays": ["friday:monday"]}]},
+     ["week", "weekend"], [], "its mute_time_intervals together cover every minute"),
+    ({"all": [{"weekdays": ["monday:sunday"], "location": "Europe/Berlin"}], "utc": []},
+     ["all", "utc"], [], "its mute_time_intervals 'all' covers every minute"),
+    ({"weekend": [{"weekdays": ["friday:monday"]}], "off": [{"weekdays": ["saturday:sunday"]}]},
+     ["weekend"], ["off"], "cover every time its active_time_intervals allow"),
     ({"office": [{"weekdays": ["monday:friday"],
                   "times": [{"start_time": "09:00", "end_time": "17:00"}]}],
       "daytime": [{"times": [{"start_time": "08:00", "end_time": "20:00"}]}]},
@@ -5194,6 +5243,8 @@ def test_route_always_muted(today, defs, mute, active, why):
     ({"office": [{"weekdays": ["monday:friday"]}],
       "nights": [{"times": [{"start_time": "00:00", "end_time": "08:00"}]}]},
      ["nights"], ["office"]),
+    ({"week": [{"weekdays": ["tuesday:thursday"]}], "weekend": [{"weekdays": ["saturday:monday"]}]},
+     ["week", "weekend"], []),  # Friday is left
 ])
 def test_route_not_always_muted(today, defs, mute, active):
     cfg = _intervals(defs, db={"mute_time_intervals": mute, "active_time_intervals": active})
@@ -5251,6 +5302,42 @@ def test_go_template_parser_matches_go(text, error):
         assert parsed.error is None, parsed.error.message
     else:
         assert parsed.error is not None and error in parsed.error.message
+
+
+def test_alertmanager_0_35_template_functions(tmp_path):
+    """addDuration is new (#5550), and join takes any list (#5233)."""
+    text = ('{{ define "until" }}{{ (index .Alerts 0).StartsAt | addDuration "-30m" }}'
+            '{{ join ", " (list 1 2) }}{{ .CommonLabels.Values | join ", " }}{{ end }}')
+    (tmp_path / "a.tmpl").write_text(text)
+    cfg = dict(_slack(title='{{ template "until" . }}', text='{{ addDuration "1h" now }}'),
+               templates=["a.tmpl"])
+    assert _tpl(cfg, basedir=str(tmp_path)) == {}
+    (tmp_path / "a.tmpl").write_text(text.replace("addDuration", "addDurations"))
+    code, msg = _tpl(cfg, basedir=str(tmp_path))["templates[0]"]
+    assert code == "bad-template-file" and 'function "addDurations" not defined' in msg
+
+
+def test_alertmanager_0_35_receiver_fields():
+    """New fields aren't reported, and their text is checked as a template."""
+    receiver = {
+        "name": "r",
+        "slack_configs": [{"api_url": "https://slack.com/api/chat.postMessage", "channel": "#a",
+                           "post_updates_to_thread": True}],
+        "telegram_configs": [{"bot_token_file": "/t", "chat_id": 1, "timeout": "10s"}],
+        "rocketchat_configs": [{"token_file": "/t", "token_id_file": "/i", "channel": "a",
+                                "message_text": "{{ .CommonLabels.alertname }}"}],
+        "incidentio_configs": [{"url_file": "/u", "alert_source_token_file": "/t",
+                                "metadata": {"team": "{{ .CommonLabels.team }}"}}],
+    }
+    cfg = {"global": {"resolve_timeout": "5m"}, "route": {"receiver": "r"},
+           "receivers": [receiver],
+           "event_recorder": {"file_outputs": [{"name": "log", "path": "/var/log/events"}]}}
+    assert [f.code for f in lint(cfg)] == []
+    receiver["incidentio_configs"][0]["metadata"]["team"] = "{{ .Labels.team }}"
+    receiver["rocketchat_configs"][0]["message_text"] = "{{ .CommonLabels.alertname }"
+    assert {where: code for where, (code, _) in _tpl(cfg).items()} == {
+        "receivers[r].incidentio_configs[0].metadata.team": "template-unknown-field",
+        "receivers[r].rocketchat_configs[0].message_text": "bad-template"}
 
 
 def test_go_template_lines_and_names():

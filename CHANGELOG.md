@@ -2,7 +2,21 @@
 
 ## [Unreleased]
 
+### Changed
+- amlint follows Alertmanager 0.35 (tested against 0.33.1, 0.34.2 and 0.35.1). An older
+  Alertmanager still refuses the two things accepted below, and amlint doesn't warn about
+  them: see [Known differences](https://danikdanik2013.github.io/amlint/fidelity/#known-differences).
+- `bad-time-interval` reports month numbers outside 1 to 12, such as `months: ['13']`.
+  Alertmanager 0.35 refuses to load them; older ones still do.
+
 ### Fixed
+- `bad-time-interval` accepts weekday ranges that wrap around the end of the week, such as
+  `weekdays: ['friday:monday']`, as Alertmanager 0.35 does. `time-interval-never-active` and
+  `route-always-muted` read them as Friday to Monday. Grafana and the Prometheus operator
+  still refuse them, so they stay an error in Grafana's files and in AlertmanagerConfig
+  resources, and the message says who refuses them.
+- `bad-template-file` and `bad-template` know `addDuration`, a template function new in
+  Alertmanager 0.35.
 - Homebrew install docs: `brew install amlint` fails on Homebrew 6 and newer because the tap
   isn't trusted. Install with the full name, `brew install danikdanik2013/amlint/amlint`,
   which trusts the formula. The editor docs say where Homebrew puts amlint on Apple Silicon.

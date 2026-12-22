@@ -17,15 +17,15 @@ from typing import Dict, Iterator, List, NamedTuple, Optional, Set, Tuple
 from .gotemplate import DATA, GO_TYPE, GRAFANA_MEMBERS, MEMBERS, line_of, parse
 from .linter import ERROR, Finding, _dict_items, _receivers
 
-# DefaultFuncs in Alertmanager 0.34 (template/template.go); Go's own are added by parse().
+# DefaultFuncs in Alertmanager 0.35 (template/template.go); Go's own are added by parse().
 AM_FUNCS = frozenset({
     "toUpper", "toLower", "title", "join", "match", "safeHtml", "reReplaceAll", "stringSlice",
     "trimSpace", "date", "tz", "since", "humanizeDuration", "safeUrl", "urlUnescape", "toJson",
     "list", "append", "dict", "now", "toDate", "mustToDate", "base64encode", "base64decode",
-    "routeLabels",
+    "routeLabels", "addDuration",
 })
 
-# The templates Alertmanager 0.34 defines itself (template/default.tmpl and email.tmpl).
+# The templates Alertmanager 0.35 defines itself (template/default.tmpl and email.tmpl).
 DEFAULT_TEMPLATES = frozenset({
     "__alertmanager", "__alertmanagerURL", "__subject", "__description", "__text_alert_list",
     "__text_alert_list_markdown",

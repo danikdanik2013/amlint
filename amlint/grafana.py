@@ -25,6 +25,8 @@ from typing import Dict, List, Optional, Set, Tuple
 
 import yaml
 
+from .timeintervals import GRAFANA, read_by
+
 GRAFANA_VERSION = "v13.2.4"
 
 # Lists of a provisioning file that make up the notification config.
@@ -291,4 +293,9 @@ def _walk(route, path):
 
 def _done(loaded):
     loaded.skip_codes = set(SKIP_CODES)
+    cfg = loaded.cfg = dict(loaded.cfg)
+    for key in ("mute_time_intervals", "time_intervals"):
+        if isinstance(cfg.get(key), list):
+            cfg[key] = [read_by(GRAFANA, ti) if isinstance(ti, dict) else ti
+                        for ti in cfg[key]]
     return loaded
