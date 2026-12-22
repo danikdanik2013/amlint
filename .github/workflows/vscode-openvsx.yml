@@ -1,14 +1,16 @@
 name: Publish VS Code extension to Open VSX
 
 # Open VSX is the extension registry of VSCodium, Cursor and Gitpod. This runs only when a
-# maintainer starts it by hand (Actions → this workflow → Run workflow), and needs the
-# OVSX_PAT secret: see editors/vscode/PUBLISHING.md.
+# maintainer starts it by hand (Actions → this workflow → Run workflow). No token is stored:
+# Open VSX trusts this file as the extension's trusted publisher, so renaming it or the
+# environment breaks publishing. See editors/vscode/PUBLISHING.md.
 
 on:
   workflow_dispatch:
 
 permissions:
   contents: read
+  id-token: write  # required for trusted publishing
 
 jobs:
   publish:
@@ -36,11 +38,4 @@ jobs:
         run: npm run package
 
       - name: Publish to Open VSX
-        env:
-          OVSX_PAT: ${{ secrets.OVSX_PAT }}
-        run: |
-          if [ -z "$OVSX_PAT" ]; then
-            echo "::error::No OVSX_PAT secret: create an Open VSX token and add it first (editors/vscode/PUBLISHING.md)."
-            exit 1
-          fi
-          npx ovsx publish amlint-*.vsix -p "$OVSX_PAT"
+        run: npx ovsx publish amlint-*.vsix --trusted-publishing

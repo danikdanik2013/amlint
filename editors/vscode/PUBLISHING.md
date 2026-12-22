@@ -23,8 +23,10 @@ the `.vsix` and keeps it as a workflow artifact. These are the steps for a maint
    npx ovsx create-namespace dpyly -p <open-vsx-token>
    ```
 
-   Then add the token as the `OVSX_PAT` secret of the `openvsx` environment (Settings →
-   Environments) so the publish workflow can use it.
+   The first version has to be published with the token. After that the workflow needs none:
+   on https://open-vsx.org/user-settings/trusted-publishers, register it as the trusted
+   publisher of `dpyly.amlint`: owner `danikdanik2013`, repository `amlint`, workflow
+   `vscode-openvsx.yml`, environment `openvsx`.
 
 ## Each release
 
@@ -48,8 +50,8 @@ the `.vsix` and keeps it as a workflow artifact. These are the steps for a maint
    Or upload the `.vsix` by hand on https://marketplace.visualstudio.com/manage.
 
 4. Publish the same version to Open VSX: run the **Publish VS Code extension to Open VSX**
-   workflow (Actions → Run workflow). It tests, packages and publishes with the `OVSX_PAT`
-   secret. From your own machine instead:
+   workflow (Actions → Run workflow) on `main`. It tests, packages and publishes as the
+   trusted publisher, without a stored token. From your own machine instead:
    `npx ovsx publish amlint-<version>.vsix -p <open-vsx-token>`.
 
 ## Automating it later
@@ -69,8 +71,8 @@ To publish from CI instead of uploading by hand:
   publisher as a Contributor. The workflow then signs in with `azure/login` and runs
   `npx vsce publish --azure-credential`. Microsoft documents the setup for Azure Pipelines
   only: https://code.visualstudio.com/api/working-with-extensions/publishing-extension
-- **Open VSX** (VSCodium, Cursor) takes a token that Azure's retirement doesn't affect.
-  `.github/workflows/vscode-openvsx.yml` already publishes with it, when started by hand.
+- **Open VSX** (VSCodium, Cursor) is done: `.github/workflows/vscode-openvsx.yml` publishes
+  there as a trusted publisher, when started by hand.
 
 Don't trigger publishing with a tag that starts with `v`: `publish.yml` publishes amlint to
 PyPI on every `v*` tag.
