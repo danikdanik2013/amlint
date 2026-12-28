@@ -9,13 +9,15 @@ one alert; a missing step ends it, and the next point starts another.
 
 import http.client
 import json
+import ssl
 import time
 import urllib.error
-import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Callable, Dict, Iterator, List, Optional, TextIO, Tuple
 from urllib.parse import urlencode, urlsplit
+
+from .httpconfig import Login
 
 QUERY = 'ALERTS{alertstate="firing"}'
 DAY = 86400
@@ -63,7 +65,8 @@ def _in_order(alerts: List[Alert]) -> List[Alert]:
 # ── From Prometheus ──────────────────────────────────────────────────
 
 def fetch(url: str, days: int, step: int, now: Optional[int] = None,
-          progress: Optional[Progress] = None) -> Tuple[History, List[str]]:
+          progress: Optional[Progress] = None,
+          login: Optional[Login] = None) -> Tuple[History, List[str]]:
     """The alerts that fired in the last `days` days, and the warnings Prometheus gave.
     `progress` is called with the number of requests done and to do."""
     api = _api(url)
@@ -77,7 +80,7 @@ def fetch(url: str, days: int, step: int, now: Optional[int] = None,
     for n, (begin, finish) in enumerate(parts):
         if progress:
             progress(n, len(parts))
-        result, warned = _query_range(api, begin, finish, step)
+        result, warned = _query_range(api, begin, finish, step, login or Login())
         warnings += [w for w in warned if w not in warnings]
         try:
             for series in result:
@@ -119,8 +122,8 @@ def _add(series: dict, step: int, alerts: List[Alert], latest: Dict[tuple, Alert
 def _api(url: str) -> str:
     """The query_range endpoint below a Prometheus address, which may have a path."""
     if "@" in url.split("//", 1)[-1].split("/", 1)[0]:  # don't print this one
-        raise HistoryError("the Prometheus address has a user name or password in it, which "
-                           "replay doesn't support")
+        raise HistoryError("the Prometheus address has a user name or password in it. Put them "
+                           "into a file for --http-config instead")
     try:
         parts = urlsplit(url)
         parts.port  # raises ValueError when it isn't a number
@@ -134,20 +137,26 @@ def _api(url: str) -> str:
     return url.rstrip("/") + "/api/v1/query_range"
 
 
-def _query_range(api: str, start: int, end: int, step: int) -> Tuple[list, List[str]]:
+def _query_range(api: str, start: int, end: int, step: int,
+                 login: Login) -> Tuple[list, List[str]]:
     params = urlencode({"query": QUERY, "start": start, "end": end, "step": step})
     base = api[:-len("/api/v1/query_range")]
-    request = urllib.request.Request(f"{api}?{params}", headers={
-        "Accept": "application/json", "User-Agent": "amlint"})
     try:
-        with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+        with login.open(f"{api}?{params}", TIMEOUT) as response:
             body = response.read()
     except urllib.error.HTTPError as e:
         with e:
             detail = _error_of(e)
+        if e.code in (401, 403):
+            detail += (". It refused the login or the tenant" if login.headers else
+                       ". It needs a login or a tenant: see --header and --http-config")
         raise HistoryError(f"{base} answered HTTP {e.code} {e.reason}{detail}") from None
     except (OSError, http.client.HTTPException) as e:  # URLError is an OSError
         reason = getattr(e, "reason", None) or e
+        if isinstance(reason, ssl.SSLCertVerificationError):
+            raise HistoryError(f"can't reach Prometheus at {base}: its certificate isn't "
+                               f"trusted: {reason.verify_message}. If a private CA signed it, "
+                               f"give that as ca_file with --http-config") from None
         reason = getattr(reason, "strerror", None) or reason
         if "timed out" in str(reason):
             reason = "it took too long to answer. If the query is too heavy, use a larger --step"

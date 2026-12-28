@@ -827,6 +827,8 @@ later: check that list yourself. Use `--exit-zero` when a change moves alerts on
 | Flag | What it does |
 |------|--------------|
 | `--prometheus URL` | Read the alerts from this Prometheus. The address may have a path, as in `https://example.com/prometheus` |
+| `--header 'NAME: VALUE'` | Send this header to Prometheus, for a [login or a tenant](#replay-login). Repeat for more headers |
+| `--http-config FILE` | Log in to Prometheus as this [file](#replay-login) says |
 | `--history FILE` | Read the alerts from a file instead ([details](#replay-export)) |
 | `--days N` | How far back to look. The default is 30 |
 | `--step DURATION` | How often to look for firing alerts, such as `30s` or `5m`. The default is `1m` |
@@ -918,6 +920,51 @@ minute by default, so two alerts seconds apart may share a notification in one a
 other. For the same reason, an alert of a minute or two may be lost in one and sent in the
 other. Compare the two columns with each other rather than with your Slack channel.
 
+### A Prometheus that needs a login { #replay-login }
+
+For a token or a tenant, a header is enough:
+
+```bash
+amlint replay main.yml alertmanager.yml --prometheus https://mimir.example.com/prometheus \
+  --header "Authorization: Bearer $TOKEN" --header "X-Scope-OrgID: team-a"
+```
+
+Other users of the machine can see the arguments of a command. To keep a secret out of them, or
+for a password or a private CA, use a file:
+
+```yaml
+# http.yml
+basic_auth:
+  username: "123456"
+  password_file: grafana-token   # next to this file
+http_headers:
+  X-Scope-OrgID:
+    values: [team-a]
+tls_config:
+  ca_file: ca.pem
+```
+
+```bash
+amlint replay main.yml alertmanager.yml --prometheus https://prometheus.example.com \
+  --http-config http.yml
+```
+
+It is the file `amtool` and `promtool` read with `--http.config.file`, so you may have one
+already. amlint reads these keys, and stops at any other, such as `oauth2`:
+
+| Key | What amlint reads in it |
+|-----|-------------------------|
+| `basic_auth` | `username`, `password`, or `username_file`, `password_file` |
+| `authorization` | `credentials` or `credentials_file`, and `type` (default `Bearer`) |
+| `bearer_token`, `bearer_token_file` | The old way to write `authorization` |
+| `http_headers` | `values`, `secrets` or `files` for each header |
+| `tls_config` | `ca_file` or `ca`, `cert_file` with `key_file`, `insecure_skip_verify` |
+| `follow_redirects`, `proxy_from_environment` | Both are on unless they say `false` |
+
+- With both flags, a `--header` replaces the same header from the file.
+- A redirect to another host, such as a login page, doesn't get the login.
+- A proxy comes from `HTTPS_PROXY` and `NO_PROXY`, as for most tools.
+
 ### Replay in CI without access to Prometheus { #replay-export }
 
 Save the history where Prometheus can be reached, for example in a nightly job:
@@ -958,8 +1005,8 @@ amlint replay main.yml alertmanager.yml --history alerts.json
   and every delivery worked.
 - **More than Prometheus keeps.** Its default retention is 15 days. The first line of the
   output shows when the first alert was seen.
-- **A Prometheus that asks for a login.** There is no option for a password or a token yet.
-  Use a port-forward, or export where no login is needed.
+- **A login with OAuth 2.0.** Get a token first, and pass it as a
+  [header](#replay-login).
 
 ## Run amlint in CI { #ci-integration }
 

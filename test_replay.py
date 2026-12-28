@@ -3,7 +3,10 @@ Run: python3 -m pytest test_replay.py -v"""
 
 import json
 import random
+import shutil
 import socket
+import ssl
+import subprocess
 import threading
 import time
 from collections import defaultdict
@@ -17,6 +20,7 @@ import pytest
 from amlint import history, notifications
 from amlint.cli import _rough_duration, main
 from amlint.history import DAY, MAX_POINTS, Alert, History, HistoryError, chunks, fetch
+from amlint.httpconfig import HTTPConfigError, Login, load, parse_header
 from amlint.notifications import Firing
 from amlint.replay import KINDS, Side, replay
 
@@ -35,6 +39,9 @@ class FakePrometheus:
     def __init__(self) -> None:
         self.alerts = []
         self.requests = []  # (path, {parameter: value}) of every request
+        self.headers = []  # the headers of every request
+        self.wants = {}  # headers it answers 401 without
+        self.moved = None  # the address to redirect every request to, before the path
         self.answer = None  # (status, body) to send instead of the data
         self.warnings = []
         self.delay = 0
@@ -45,10 +52,18 @@ class FakePrometheus:
                 url = urlsplit(self.path)
                 query = {k: v[0] for k, v in parse_qs(url.query).items()}
                 fake.requests.append((url.path, query))
+                fake.headers.append(self.headers)
                 time.sleep(fake.delay)
-                status, body = fake.answer or fake.query_range(query)
+                if any(self.headers[name] != value for name, value in fake.wants.items()):
+                    status, body = 401, "no org id"
+                elif fake.moved:
+                    status, body = 302, ""
+                else:
+                    status, body = fake.answer or fake.query_range(query)
                 try:
                     self.send_response(status)
+                    if status == 302:
+                        self.send_header("Location", fake.moved + self.path)
                     self.end_headers()
                     self.wfile.write(body.encode())
                 except OSError:
@@ -89,7 +104,7 @@ class FakePrometheus:
 
 @pytest.fixture
 def prometheus(monkeypatch):
-    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
     monkeypatch.setattr(history, "time", SimpleNamespace(time=lambda: NOW + 17))
     fake = FakePrometheus()
     yield fake
@@ -982,6 +997,191 @@ def test_missing_files(prometheus, files, capsys):
     assert code == 2 and "File not found: nope.yml" in err
 
 
+# ── Logins ───────────────────────────────────────────────────────────
+
+def test_a_login_from_the_command_line(prometheus, files, capsys):
+    prometheus.fire("2026-12-22 10:00", alertname="A", team="db", severity="critical")
+    prometheus.wants = {"Authorization": "Bearer hunter2", "X-Scope-OrgID": "team-a"}
+    args = ["old.yml", "new.yml", "--prometheus", prometheus.url, "--days", "2"]
+    code, out, err = run(capsys, *args)
+    assert (code, out) == (2, "")
+    assert err.endswith("answered HTTP 401 Unauthorized. It needs a login or a tenant: see "
+                        "--header and --http-config\n")
+    login = ["--header", "Authorization: Bearer hunter2", "--header", "X-Scope-OrgID:team-a"]
+    code, out, err = run(capsys, *args, *login)
+    assert (code, err) == (1, "") and "db-pager" in out
+    prometheus.wants["X-Scope-OrgID"] = "team-b"
+    code, out, err = run(capsys, *args, *login)
+    assert err.endswith("HTTP 401 Unauthorized. It refused the login or the tenant\n")
+    assert "hunter2" not in out + err
+
+
+@pytest.mark.parametrize("config, wants", [
+    ("basic_auth: {username: me, password: 0123}", {"Authorization": "Basic bWU6MDEyMw=="}),
+    ("basic_auth: {username: me, password_file: token}",
+     {"Authorization": "Basic bWU6aHVudGVyMg=="}),
+    ("authorization: {credentials_file: token}", {"Authorization": "Bearer hunter2"}),
+    ("authorization: {type: Token, credentials: abc}", {"Authorization": "Token abc"}),
+    ("bearer_token: abc", {"Authorization": "Bearer abc"}),
+    ("bearer_token_file: token", {"Authorization": "Bearer hunter2"}),
+    ("http_headers: {X-Scope-OrgID: {values: [a, b]}, X-Key: {files: [token]}}",
+     {"X-Scope-OrgID": "a, b", "X-Key": "hunter2"}),
+    ("follow_redirects: true\nenable_http2: true\nproxy_from_environment: true", {}),
+    ("", {}),
+])
+def test_a_login_from_the_file_amtool_reads(prometheus, files, capsys, tmp_path, config, wants):
+    # the same headers amtool 0.34.1 sends with --http.config.file, from the same files
+    prometheus.fire("2026-12-22 10:00", alertname="A")
+    prometheus.wants = wants
+    (tmp_path / "http").mkdir()
+    (tmp_path / "http" / "login.yml").write_text(config)
+    (tmp_path / "http" / "token").write_text(" hunter2\n")  # next to the config
+    code, out, err = run(capsys, "old.yml", "new.yml", "--prometheus", prometheus.url,
+                         "--http-config", "http/login.yml")
+    assert (code, err) == (0, "")
+
+
+def test_a_header_replaces_the_one_from_the_file(prometheus, files, capsys):
+    prometheus.fire("2026-12-22 10:00", alertname="A")
+    prometheus.wants = {"X-Scope-OrgID": "b", "X-Other": "c"}
+    files(login="http_headers: {X-Scope-OrgID: {values: [a]}, X-Other: {values: [c]}}")
+    code, _, err = run(capsys, "old.yml", "new.yml", "--prometheus", prometheus.url,
+                       "--http-config", "login.yml", "--header", "x-scope-orgid: b")
+    assert (code, err) == (0, "")
+
+
+@pytest.mark.parametrize("config, message", [
+    ("basic_auth: {username: me, password: hunter2}\nauthorization: {credentials: hunter2}",
+     "more than one of basic_auth, authorization"),
+    ("basic_auth: {username: me, password: hunter2, password_file: token}",
+     "both basic_auth.password and basic_auth.password_file"),
+    ("authorization: {type: Basic, credentials: hunter2}", "use basic_auth for a password"),
+    ("authorization: {type: Bearer}", "authorization has no credentials"),
+    ("authorization: {credentials: ''}", "the Authorization header has no value"),
+    ("authorization: {credentials_file: missing}", "missing: No such file or directory"),
+    ("http_headers: {Authorization: {values: [hunter2]}}", "use authorization or basic_auth"),
+    ("http_headers: {'X Y': {values: [hunter2]}}", "'X Y' is not the name of a header"),
+    ("http_headers: {X-Key: hunter2}", "http_headers.X-Key must be a mapping"),
+    ("http_headers: {X-Key: {values: hunter2}}", "http_headers.X-Key.values must be a list"),
+    ("oauth2: {client_id: a, client_secret: hunter2}", "amlint doesn't support oauth2"),
+    ("basic_auth: {username: me, pasword: hunter2}", "doesn't support basic_auth.pasword"),
+    ("tls_config: {server_name: a}", "amlint doesn't support tls_config.server_name"),
+    ("tls_config: {cert_file: a}", "tls_config needs both cert_file and key_file"),
+    ("tls_config: {ca_file: missing}", "missing: No such file or directory"),
+    ("tls_config: {ca_file: token}", "token: "),
+    ("tls_config: {insecure_skip_verify: maybe}", "insecure_skip_verify must be true or false"),
+    ("[hunter2]", "must be a mapping"),
+    ("a: 'hunter2\nb: {", "not valid YAML, at line"),
+])
+def test_a_login_that_cannot_be_used(files, capsys, tmp_path, config, message):
+    files(login=config)
+    (tmp_path / "token").write_text("hunter2")
+    code, out, err = run(capsys, "old.yml", "new.yml", "--prometheus", "http://127.0.0.1:1",
+                         "--http-config", "login.yml")
+    assert (code, out) == (2, "") and message in err
+    assert err.startswith("Cannot use the login (login.yml): ") and "hunter2" not in err
+
+
+@pytest.mark.parametrize("header, message", [
+    ("hunter2", "expected a header such as 'X-Scope-OrgID: team-a'"),
+    ("Two Words: hunter2", "expected a header such as"),
+    ("Authorization: Bearer ", "the Authorization header has no value. Is the variable it comes"),
+    ("X-Scope-OrgID:", "the X-Scope-OrgID header has no value"),
+    ("X-Key: hunter2\nX-Other: 1", "the X-Key header has a character that isn't allowed"),
+    ("X-Key: hunter2\u2026", "the X-Key header has a character that isn't allowed"),
+])
+def test_bad_headers_are_not_printed(files, capsys, header, message):
+    code, out, err = run(capsys, "old.yml", "new.yml", "--prometheus", "x", "--header", header)
+    assert (code, out) == (2, "") and message in " ".join(err.split())
+    assert "hunter2" not in err
+
+
+def test_a_redirect_to_another_host_does_not_get_the_login(prometheus):
+    prometheus.fire("2026-12-22 10:00", alertname="A")
+    other = FakePrometheus()
+    other.alerts = prometheus.alerts
+    login = Login({"authorization": "Bearer hunter2", "x-scope-orgid": "a"})
+
+    def follow(url):
+        prometheus.moved = url
+        fetch(prometheus.url, days=1, step=60, login=login)
+        return [other.headers[-1][name] for name in ("Authorization", "X-Scope-OrgID")]
+    try:
+        port = other.server.server_port
+        assert follow(f"http://localhost:{port}") == [None, None]
+        # the same host, as from http to https
+        assert follow(f"http://127.0.0.1:{port}") == ["Bearer hunter2", "a"]
+        # over another host and back: only the host it was meant for gets it
+        other.moved, prometheus.wants = prometheus.url, {}
+        back = FakePrometheus()
+        back.alerts, other.moved = prometheus.alerts, None
+        prometheus.moved, other.moved = f"http://localhost:{port}", back.url
+        fetch(prometheus.url, days=1, step=60, login=login)
+        assert other.headers[-1]["Authorization"] is None
+        assert back.headers[-1]["Authorization"] == "Bearer hunter2"
+        back.server.shutdown()
+        back.server.server_close()
+        login.follow_redirects = False
+        with pytest.raises(HistoryError, match="answered HTTP 302 Found"):
+            fetch(prometheus.url, days=1, step=60, login=login)
+    finally:
+        other.server.shutdown()
+        other.server.server_close()
+
+
+def test_a_login_is_not_sent_unencrypted_after_https():
+    from amlint.httpconfig import _same_server
+    assert _same_server("http://a/x", "https://a:8443/y")
+    assert _same_server("https://A/x", "https://a/y")
+    assert not _same_server("https://a/x", "http://a/x")
+    assert not _same_server("http://a/x", "http://a.b/x")
+
+
+@pytest.fixture(scope="module")
+def certificate(tmp_path_factory):
+    """A self-signed certificate for 127.0.0.1 and its key, as files."""
+    if not shutil.which("openssl"):
+        pytest.skip("needs openssl to make a certificate")
+    where = tmp_path_factory.mktemp("tls")
+    cert, key = where / "cert.pem", where / "key.pem"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+                    "-subj", "/CN=amlint test", "-addext", "subjectAltName=IP:127.0.0.1",
+                    "-keyout", str(key), "-out", str(cert)], check=True, capture_output=True)
+    return cert, key
+
+
+def test_private_ca_and_client_certificate(prometheus, files, capsys, certificate):
+    cert, key = certificate
+    prometheus.fire("2026-12-22 10:00", alertname="A")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    context.load_verify_locations(cert)
+    context.verify_mode = ssl.CERT_OPTIONAL
+    prometheus.server.socket = context.wrap_socket(prometheus.server.socket, server_side=True)
+    url = prometheus.url.replace("http:", "https:")
+
+    def replay_with(**tls):
+        files(login=json.dumps({"tls_config": tls}))
+        return run(capsys, "old.yml", "new.yml", "--prometheus", url, "--days", "1",
+                   "--http-config", "login.yml")
+    code, _, err = replay_with()
+    assert code == 2 and "its certificate isn't trusted: self" in err
+    assert err.endswith("If a private CA signed it, give that as ca_file with --http-config\n")
+    assert replay_with(insecure_skip_verify=True)[0] == 0
+    assert replay_with(ca_file=str(cert))[0] == 0
+    assert replay_with(ca=cert.read_text())[0] == 0
+    context.verify_mode = ssl.CERT_REQUIRED
+    assert replay_with(ca_file=str(cert))[0] == 2
+    assert replay_with(ca_file=str(cert), cert_file=str(cert), key_file=str(key))[0] == 0
+
+
+def test_login_errors_and_defaults(tmp_path):
+    with pytest.raises(HTTPConfigError, match="No such file or directory"):
+        load(str(tmp_path / "missing.yml"))
+    assert parse_header("X-A:  b: c ") == ("X-A", "b: c")
+    assert Login().headers == {} and Login().context is None
+
+
 # ── Errors ───────────────────────────────────────────────────────────
 
 def test_unreachable_server(files, capsys, monkeypatch):
@@ -1052,6 +1252,8 @@ def test_a_password_in_the_address_is_refused_and_not_printed():
     (["--prometheus", "x"], "give the old and the new config, or --export"),
     (["old.yml", "new.yml", "--history", "x", "--export", "y"], "--export writes what"),
     (["old.yml", "new.yml", "--history", "x", "--days", "3"], "--days and --step go with"),
+    (["old.yml", "new.yml", "--history", "x", "--header", "A: b"], "--header and --http-config go"),
+    (["old.yml", "new.yml", "--history", "x", "--http-config", "y"], "--header and --http-config"),
     (["old.yml", "new.yml", "--prometheus", "x", "--days", "0"], "expected a number of days"),
     (["old.yml", "new.yml", "--prometheus", "x", "--step", "500ms"], "expected a duration"),
 ])
