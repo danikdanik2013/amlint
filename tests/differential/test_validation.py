@@ -1,16 +1,18 @@
 """`amtool check-config` rejects a config exactly when amlint reports an error that
 ALSO_CAUGHT_BY_AMTOOL says amtool catches too."""
 
+import json
 import re
 
 import pytest
 from conftest import EXAMPLES, PHASES, SEED
 from harness import dump, version_tuple, write_config
 from hypothesis import event, given, seed, settings
+from hypothesis import strategies as st
 from reduce import reduce
 from strategies import WRAPPED_WEEKDAYS, validation_configs
 
-from amlint import values
+from amlint import target, values
 from amlint.explains import ALSO_CAUGHT_BY_AMTOOL
 from amlint.formats import load_input
 from amlint.keys import CONFIG, Lenient
@@ -22,24 +24,11 @@ from amlint.linter import ERROR, lint
 UNKNOWN_UNICODE_CLASS = re.compile(r"invalid character class range: `\\[pP]")
 
 
-def older_time_intervals(version: str, accepted: bool, why: str, errors) -> str:
-    """Alertmanager before 0.35 reads time intervals differently, and amlint follows 0.35
-    (docs/fidelity.md): it rejects weekday ranges that wrap around the end of the week
-    (#5579) and accepts month numbers outside 1 to 12 (#5626). The difference that explains
-    a disagreement with such a version, or ""."""
-    if not version_tuple(version) or version_tuple(version) >= (0, 35, 0):
-        return ""
-    if not accepted and not errors and "start day cannot be before end day" in why:
-        return "rejects a wrapped weekday range"
-    if accepted and all(f.code == "bad-time-interval"
-                        and "is not a valid month: out of range" in f.msg for f in errors):
-        return "accepts a month outside 1 to 12"
-    return ""
-
-
-def outcome(amtool, workdir: str, cfg: dict, name: str = "validation.yml"):
+def outcome(amtool, workdir: str, cfg: dict, name: str = "validation.yml",
+            mode: str = "fallback"):
     """(amtool accepts, its message, amlint's errors that amtool also catches)."""
     path = write_config(cfg, workdir, name)
+    amtool.aim(mode)
     accepted, output = amtool.check_config(path)
     # "Checking '<path>'  FAILED: <why>" -> "<why>"
     why = re.sub(r"(?s)^Checking '[^']*'\s*", "", output).split("\n")[0]
@@ -52,9 +41,10 @@ def outcome(amtool, workdir: str, cfg: dict, name: str = "validation.yml"):
 
 @seed(SEED)
 @settings(settings.get_profile("differential"), max_examples=EXAMPLES, phases=PHASES)
-@given(cfg=validation_configs())
-def test_check_config_parity(amtool, workdir, cfg):
-    accepted, why, errors = outcome(amtool, workdir, cfg)
+@given(cfg=validation_configs(), mode=st.sampled_from(target.MODES))
+def test_check_config_parity(amtool, workdir, cfg, mode):
+    accepted, why, errors = outcome(amtool, workdir, cfg, mode=mode)
+    event(mode)
     for f in errors:
         event(f.code)
     if accepted == (not errors):
@@ -62,25 +52,21 @@ def test_check_config_parity(amtool, workdir, cfg):
     if not accepted and not errors and UNKNOWN_UNICODE_CLASS.search(why):
         event("known gap: amlint does not check Unicode class names")
         return
-    older = older_time_intervals(amtool.version, accepted, why, errors)
-    if older:
-        event(f"Alertmanager < 0.35 {older}")
-        return
 
     def fails(candidate) -> bool:  # still disagrees, the same way and for the same reason
         if not isinstance(candidate, dict):
             return False
-        a, w, e = outcome(amtool, workdir, candidate, "reduce.yml")
+        a, w, e = outcome(amtool, workdir, candidate, "reduce.yml", mode)
         return a == accepted and w == why and bool(e) == bool(errors) and (
             {f.code for f in e} == {f.code for f in errors})
 
     cfg = reduce(cfg, fails)
-    accepted, why, errors = outcome(amtool, workdir, cfg, "reduced.yml")
+    accepted, why, errors = outcome(amtool, workdir, cfg, "reduced.yml", mode)
     found = "\n".join(f"  {f.code} at {f.where}: {f.msg}" for f in errors) or "  (none)"
     raise AssertionError(
         f"amtool check-config {'accepts' if accepted else 'rejects'} the config, but amlint "
         f"reports {'errors' if errors else 'no error'} that amtool catches too "
-        f"(Alertmanager {amtool.version})\n\namtool:  {why}\namlint:\n{found}\n\n"
+        f"(Alertmanager {amtool.version}, {mode} mode)\n\namtool:  {why}\namlint:\n{found}\n\n"
         f"config.yml (reduced):\n{dump(cfg)}"
     )
 
@@ -90,15 +76,58 @@ def test_check_config_parity(amtool, workdir, cfg):
     *(("months", months, False) for months in ("13", "0", "1:13", "-1:2")),
 ])
 def test_time_intervals_changed_in_0_35(amtool, workdir, field, value, valid):
-    """amlint reads these as Alertmanager 0.35 does, and older versions the other way round."""
+    """Alertmanager 0.35 reads these the other way round than the versions before it."""
     cfg = {"route": {"receiver": "a"}, "receivers": [{"name": "a"}],
            "time_intervals": [{"name": "x", "time_intervals": [{field: [value]}]}]}
     accepted, why, errors = outcome(amtool, workdir, cfg, "interval.yml")
-    assert (not errors) == valid
-    if version_tuple(amtool.version) >= (0, 35, 0):
-        assert accepted == valid, why
-    else:
-        assert accepted != valid and older_time_intervals(amtool.version, accepted, why, errors)
+    assert accepted == (not errors) == (valid == (version_tuple(amtool.version) >= (0, 35, 0))), why
+
+
+LABEL_NAMES = {
+    "group_by": {"route": {"receiver": "a", "group_by": ["NAME"]}},
+    "labels": {"route": {"receiver": "a", "labels": {"NAME": "x"}}},
+    "equal": {"inhibit_rules": [{"source_matchers": ["a=b"], "target_matchers": ["c=d"],
+                                 "equal": ["NAME"]}]},
+    "matchers": {"route": {"receiver": "a", "routes": [{"matchers": ['"NAME"="x"']}]}},
+    "match": {"route": {"receiver": "a", "routes": [{"match": {"NAME": "x"}}]}},
+}
+
+
+@pytest.mark.parametrize("mode", target.MODES)
+@pytest.mark.parametrize("place", LABEL_NAMES)
+def test_label_names(amtool, workdir, mode, place):
+    if place == "labels" and version_tuple(amtool.version) < (0, 34, 0):
+        pytest.skip("a route has no labels yet")
+    for name in ("a", "_a1", "service.name", "1a", "é", "a b", "a:b", "", "..."):
+        text = json.dumps({"route": {"receiver": "a"}, "receivers": [{"name": "a"}],
+                           **LABEL_NAMES[place]}, ensure_ascii=False).replace("NAME", name)
+        accepted, why, errors = outcome(amtool, workdir, json.loads(text), "name.yml", mode)
+        assert accepted == (not errors), f"{name!r}: {why}\n{[f.msg for f in errors]}"
+
+
+ENTRIES = [
+    'a=b', 'a="b"', "a=b c", "a=~[0-9]{3}", 'a=~"x\\.y"', 'a=~"x\\\\.y"', 'a="x', '{a="b"}',
+    "a=b,", "",
+    '"a"="b"', 'a="b",c=d', "a='b'", 'a="\\t"', 'a=~"\\bx"', "a=é", "é=a", "a.b=c", "a=b=c", 'a=""',
+    "a=", "{}", "{a=b", "a=b}", 'a="\\u00e9"', "a =b", "a!~x|y", 'a=~"("',
+]
+
+
+@pytest.mark.parametrize("mode", target.MODES)
+def test_matcher_entries(amtool, workdir, mode):
+    """Each mode reads the same entries as Alertmanager, and what amlint says to write instead of
+    one that UTF-8 strict mode refuses is fine there."""
+    for entry in ENTRIES:
+        def config(text):
+            return {"route": {"receiver": "a", "routes": [{"matchers": [text]}]},
+                    "receivers": [{"name": "a"}]}
+        accepted, why, errors = outcome(amtool, workdir, config(entry), "entry.yml", mode)
+        assert accepted == (not errors), f"{entry}: {why}\n{[f.msg for f in errors]}"
+        for f in errors:
+            advice = re.search(r"Write (\S.*)\.$", f.msg) if mode == "utf8-strict" else None
+            if advice and not advice[1].startswith("each matcher"):
+                accepted, why, _ = outcome(amtool, workdir, config(advice[1]), "entry.yml", mode)
+                assert accepted, f"{entry} -> {advice[1]}: {why}"
 
 
 def places(spec, path=(), seen=None):
@@ -131,20 +160,6 @@ def yaml_keys(binary: str) -> set:
         return {m.decode() for m in re.findall(rb'yaml:"([A-Za-z_][A-Za-z0-9_]*)', f.read())}
 
 
-# keys that amlint knows from a newer Alertmanager, by the first release that has them
-NEWER = {
-    (0, 35, 0): {
-        "event_recorder.file_outputs.[].name", "event_recorder.kafka_outputs.[].name",
-        "event_recorder.stdout_outputs.[].name", "event_recorder.webhook_outputs.[].name",
-        "receivers.[].incidentio_configs.[].metadata",
-        "receivers.[].rocketchat_configs.[].message_text",
-        "receivers.[].slack_configs.[].post_updates_to_thread",
-        "receivers.[].sns_configs.[].sigv4.session_name",
-        "receivers.[].sns_configs.[].sigv4.tags", "receivers.[].telegram_configs.[].timeout",
-    },
-}
-
-
 @pytest.mark.parametrize("path, spec", [
     pytest.param(path, spec, id=".".join(path) or "top level") for path, spec in places(CONFIG)])
 def test_keys(amtool, workdir, monkeypatch, path, spec):
@@ -157,14 +172,11 @@ def test_keys(amtool, workdir, monkeypatch, path, spec):
     if "nonsense" not in theirs and path and path[0] in theirs:
         pytest.skip(f"Alertmanager {amtool.version} has no {path[0]}")
     assert not accepted and "nonsense" in theirs, output
+    amtool.aim()
     with open(file, encoding="utf-8") as f:
         ours = {f.where.rsplit(".", 1)[-1] for f in load_input(f.read()).unreadable
                 if f.code == "unknown-key"}
-    assert ours <= theirs, f"amlint doesn't know {sorted(ours - theirs)}"
-    version = version_tuple(amtool.version)
-    if version >= (0, 34, 0):  # the older ones lack more
-        newer = {key for since, keys in NEWER.items() if version < since for key in keys}
-        assert {".".join((*path, key)) for key in theirs - ours} <= newer
+    assert ours == theirs, f"amlint: {sorted(ours - theirs)}, amtool: {sorted(theirs - ours)}"
 
 
 def test_values_of_nested_keys(amtool, workdir):

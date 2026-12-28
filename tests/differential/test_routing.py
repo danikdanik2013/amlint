@@ -11,6 +11,7 @@ from reduce import reduce
 from strategies import config_values, label_sets, route_configs
 
 from amlint.routing import Router, RoutingError, probe_label_sets
+from amlint.target import MODES
 
 # amlint refuses these regexes instead of guessing; Alertmanager evaluates them.
 DECLINED = ("amlint cannot evaluate", "cannot be evaluated")
@@ -78,7 +79,7 @@ def check(amtool, workdir: str, cfg: dict, labels, mine: Outcome, theirs: Outcom
     mine, theirs = amlint_outcome(path, labels), amtool_outcome(amtool, path, labels)
     args = amtool.routes_test_args("config.yml", labels)
     raise AssertionError("\n".join([
-        f"{TITLES[kinds]} (Alertmanager {amtool.version})",
+        f"{TITLES[kinds]} (Alertmanager {amtool.version}, {amtool.mode} mode)",
         "",
         f"labels:  {format_labels(labels)}",
         f"amtool:  {theirs[1]}",
@@ -94,6 +95,7 @@ def check(amtool, workdir: str, cfg: dict, labels, mine: Outcome, theirs: Outcom
 @settings(settings.get_profile("differential"), max_examples=EXAMPLES, phases=PHASES)
 @given(data=st.data())
 def test_routing_matches_amtool(amtool, workdir, data):
+    amtool.aim(data.draw(st.sampled_from(MODES), label="mode"))
     cfg = data.draw(route_configs(), label="config")
     path = write_config(cfg, workdir)
     mine = amlint_outcome(path, {})
@@ -106,6 +108,8 @@ def test_routing_matches_amtool(amtool, workdir, data):
     sets = data.draw(st.lists(label_sets(config_values(cfg)), min_size=1, max_size=6),
                      label="labels")
     sets += probe_label_sets([router], limit=PROBES)[0]
+    if amtool.mode == "classic":  # amtool can't read other label names from its command line
+        sets = [{k: v for k, v in s.items() if k.isidentifier() and k.isascii()} for s in sets]
     sets = list({frozenset(s.items()): s for s in sets}.values())
     try:
         got = amtool.receivers_many(path, sets)

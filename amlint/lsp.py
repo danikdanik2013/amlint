@@ -35,6 +35,7 @@ from urllib.request import url2pathname
 
 import yaml
 
+from . import target
 from .config import ConfigError, load_project_config, tests_for_config
 from .explains import EXPLAINS, docs_url
 from .fixes import FIXABLE, fix_edits
@@ -1032,7 +1033,18 @@ class Server:
         except (RulesError, OSError) as e:
             return None, str(e)
 
+    def _aim(self, proj: dict) -> Optional[str]:
+        """Read configs for the Alertmanager in the project config, or for the newest with the
+        reason that one can't be used."""
+        try:
+            target.use(target.of_project(proj))
+            return None
+        except ConfigError as e:
+            target.use(target.Target())
+            return str(e)
+
     def analyze(self, doc: _Document) -> _Analysis:
+        self._aim(self._project(doc.path)[0])
         if doc.analysis is None:
             analysis = _Analysis(doc.text)
             try:
@@ -1069,6 +1081,12 @@ class Server:
                           "source": "amlint",
                           "message": f"Can't read the Prometheus rules: {rules_error}. The "
                                      f"checks against them are off."})
+        problem = self._aim(proj)
+        if problem:
+            diags.append({"range": self._line_range(lines, 0), "severity": _SEVERITY[WARN],
+                          "source": "amlint",
+                          "message": f"Can't use the project config: {problem}. amlint checks for "
+                                     f"the newest Alertmanager."})
         try:
             policies = parse_policies(proj)
         except ConfigError as e:

@@ -9,7 +9,7 @@ template files. Its web UI shows the same text on the Status page.
 import re
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Dict, List, Optional
+from typing import Dict, List, NamedTuple, Optional
 from urllib.parse import urlsplit
 
 from .httpconfig import Login, RequestError, get_json, server_address
@@ -27,6 +27,11 @@ class Silence:
     ends_at: Optional[datetime] = None
 
 
+class Running(NamedTuple):
+    config: str
+    version: str  # "" if it doesn't say
+
+
 @dataclass
 class Alert:
     """A firing alert, and what Alertmanager says keeps it from every receiver."""
@@ -36,15 +41,16 @@ class Alert:
     inhibited_by: List[Dict[str, str]]  # labels of firing alerts, {} for one that just ended
 
 
-def fetch(url: str, login: Login) -> str:
-    """The config of the Alertmanager at `url`, which can also be a page of its web UI.
-    RequestError if it can't be read."""
+def fetch(url: str, login: Login) -> Running:
+    """The config and version of the Alertmanager at `url`, which can also be a page of its web
+    UI. RequestError if they can't be read."""
     address, doc = _get(url, API, login)
     config = doc.get("config") if isinstance(doc, dict) else None
     text = config.get("original") if isinstance(config, dict) else None
     if not isinstance(text, str):
         raise _unexpected(address)
-    return text
+    build = doc.get("versionInfo")
+    return Running(text, str(build.get("version") or "") if isinstance(build, dict) else "")
 
 
 def alerts(url: str, login: Login) -> List[Alert]:

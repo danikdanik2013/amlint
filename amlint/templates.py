@@ -12,18 +12,31 @@ import fnmatch
 import glob as _glob
 import os
 import posixpath
+import re
+from functools import lru_cache
 from typing import Dict, Iterator, List, NamedTuple, Optional, Set, Tuple
 
 from .gotemplate import DATA, GO_TYPE, GRAFANA_MEMBERS, MEMBERS, line_of, parse
 from .linter import ERROR, Finding, _dict_items, _receivers
+from .target import came_with, current
+from .target import name as version_name
 
-# DefaultFuncs in Alertmanager 0.35 (template/template.go); Go's own are added by parse().
+_MISSING_FUNC = re.compile(r'function "(\w+)" not defined')
+
+# DefaultFuncs in Alertmanager 0.35 (template/template.go); Go's own are added by parse(). Those
+# that weren't in 0.24 yet are below, by the minor version they came with, and so are the
+# templates and the template data.
 AM_FUNCS = frozenset({
     "toUpper", "toLower", "title", "join", "match", "safeHtml", "reReplaceAll", "stringSlice",
     "trimSpace", "date", "tz", "since", "humanizeDuration", "safeUrl", "urlUnescape", "toJson",
     "list", "append", "dict", "now", "toDate", "mustToDate", "base64encode", "base64decode",
     "routeLabels", "addDuration",
 })
+_FUNCS_SINCE = {
+    26: "trimSpace", 28: "date tz since humanizeDuration", 30: "safeUrl urlUnescape toJson",
+    32: "list append dict", 33: "now",
+    34: "toDate mustToDate base64encode base64decode routeLabels", 35: "addDuration",
+}
 
 # The templates Alertmanager 0.35 defines itself (template/default.tmpl and email.tmpl).
 DEFAULT_TEMPLATES = frozenset({
@@ -51,6 +64,26 @@ DEFAULT_TEMPLATES = frozenset({
         "color", "username", "title", "titlelink", "fallback", "text")),
 })
 
+_TEMPLATES_SINCE = {
+    25: "discord.default.title discord.default.message webex.default.message",
+    26: "__text_alert_list_markdown msteams.default.title msteams.default.text",
+    27: "msteams.default.summary",
+    28: "discord.default.content jira.default.summary jira.default.description "
+        "jira.default.priority msteamsv2.default.title msteamsv2.default.text "
+        "rocketchat.default.title rocketchat.default.alias rocketchat.default.titlelink "
+        "rocketchat.default.emoji rocketchat.default.iconurl rocketchat.default.text",
+    30: "mattermost.default.text",
+    32: "mattermost.default.color mattermost.default.username mattermost.default.title "
+        "mattermost.default.titlelink mattermost.default.fallback slack.default.color",
+}
+_FIELDS_SINCE = {26: "KV.String Pairs.String", 32: "Data.NotificationReason",
+                 34: "Data.RouteLabels"}
+
+
+def _by_name(since: Dict[int, str]) -> Dict[str, int]:
+    return {name: version for version, names in since.items() for name in names.split()}
+
+
 # Grafana's Alertmanager (a fork of 0.27) has fewer of Alertmanager's functions, and adds its
 # own (grafana/alerting templates): namespaces such as coll.Dict and data.JSON, and a few more.
 GRAFANA_FUNCS = frozenset({
@@ -72,10 +105,34 @@ class Dialect(NamedTuple):
     funcs: frozenset
     defaults: frozenset   # the templates it defines itself
     members: dict         # its template data
+    since: Dict[str, int] = {}  # what it doesn't have yet -> the minor version it came with
 
 
 ALERTMANAGER = Dialect("Alertmanager", AM_FUNCS, DEFAULT_TEMPLATES, MEMBERS)
 GRAFANA = Dialect("Grafana", GRAFANA_FUNCS, GRAFANA_TEMPLATES, GRAFANA_MEMBERS)
+
+
+@lru_cache(maxsize=None)
+def _alertmanager(version: Tuple[int, int]) -> Dialect:
+    later = {name: v for since in (_FUNCS_SINCE, _TEMPLATES_SINCE, _FIELDS_SINCE)
+             for name, v in _by_name(since).items() if version < (0, v)}
+    if not later:
+        return ALERTMANAGER
+    return Dialect("Alertmanager", AM_FUNCS - set(later), DEFAULT_TEMPLATES - set(later),
+                   {typ: {name: of for name, of in fields.items() if f"{typ}.{name}" not in later}
+                    for typ, fields in MEMBERS.items()}, later)
+
+
+def alertmanager() -> Dialect:
+    """The templates of the Alertmanager the config is for."""
+    return _alertmanager(current().version)
+
+
+def _message(error, d: Dialect) -> str:
+    """What parse() says about a template, and since when Alertmanager has a missing function."""
+    missing = _MISSING_FUNC.fullmatch(error.message)
+    since = d.since.get(missing[1]) if missing else None
+    return error.message + (f" (it {came_with(since)})" if since else "")
 
 
 def _at_send(section: str, who: str = "Alertmanager") -> str:
@@ -196,6 +253,8 @@ def _field_problem(name: str, typ: str, root: Optional[str] = DATA,
         hint = f". Inside {{{{ range .Alerts }}}} the dot is one alert: use $.{name}"
     elif typ == "Alert" and name in members["Data"]:
         hint = ". The template runs on one alert here, not on the notification data"
+    elif f"{typ}.{name}" in d.since:
+        hint = f". It {came_with(d.since[f'{typ}.{name}'])}"
     else:
         close = difflib.get_close_matches(name, sorted(members.get(typ, {})), n=1, cutoff=0.6)
         hint = f" (did you mean .{close[0]}?)" if close else ""
@@ -203,7 +262,10 @@ def _field_problem(name: str, typ: str, root: Optional[str] = DATA,
             f"fails with \"can't evaluate field {name} in type {GO_TYPE.get(typ, typ)}\"")
 
 
-def _hint(name: str, defined: Set[str]) -> str:
+def _hint(name: str, defined: Set[str], d: Dialect) -> str:
+    if name in d.since:
+        return (f" (Alertmanager defines it since 0.{d.since[name]}, and this config is for "
+                f"{version_name(current().version)})")
     close = difflib.get_close_matches(name, sorted(defined), n=1, cutoff=0.85)
     return f" (did you mean \"{close[0]}\"?)" if close else ""
 
@@ -227,7 +289,7 @@ def check_templates(cfg: dict, sources: Optional[List[Source]],
             out.append(_in_file(Finding(
                 ERROR, "bad-template-file",
                 f"Template file {src.name}, line {line_of(src.text, parsed.error.pos)}: "
-                f"{parsed.error.message}. {d.who} refuses to load this config.",
+                f"{_message(parsed.error, d)}. {d.who} refuses to load this config.",
                 src.where,
             ), src, parsed.error.pos))
         calls.append((src, parsed.calls))
@@ -247,12 +309,13 @@ def check_templates(cfg: dict, sources: Optional[List[Source]],
                                    members=d.members)
                     if parsed.error:
                         why = ("Alertmanager 0.31 and later parse it when they load the "
-                               "config, so they refuse to load it." if webhook_url
+                               "config, so they refuse to load it."
+                               if webhook_url and not current().lacks(31)
                                else _at_send(str(key), d.who))
                         out.append(Finding(
                             ERROR, "bad-template",
                             f"{label} is a template {d.who} can't parse: "
-                            f"{_at(text, parsed.error.pos)}{parsed.error.message}. {why}",
+                            f"{_at(text, parsed.error.pos)}{_message(parsed.error, d)}. {why}",
                             where,
                         ))
                         continue
@@ -272,7 +335,7 @@ def check_templates(cfg: dict, sources: Optional[List[Source]],
                         out.append(Finding(
                             ERROR, "undefined-template",
                             f"{label} calls template \"{name}\", which no template file "
-                            f"defines{_hint(name, known)}. {_at_send(str(key), d.who)}",
+                            f"defines{_hint(name, known, d)}. {_at_send(str(key), d.who)}",
                             where,
                         ))
     if files_ok and sources:
@@ -287,7 +350,7 @@ def check_templates(cfg: dict, sources: Optional[List[Source]],
                 out.append(_in_file(Finding(
                     ERROR, "undefined-template",
                     f"Template file {src.name}, line {line_of(src.text, pos)}, calls template "
-                    f"\"{name}\", which no template file defines{_hint(name, defined)}. "
+                    f"\"{name}\", which no template file defines{_hint(name, defined, d)}. "
                     f"Notifications that use it fail when {d.who} sends them.",
                     src.where,
                 ), src, pos))
@@ -297,13 +360,15 @@ def check_templates(cfg: dict, sources: Optional[List[Source]],
 def check_template_file(path: str, name: str, text: str) -> List[Finding]:
     """bad-template-file for the template file at `path` on its own, when no config amlint
     knows loads it."""
-    parsed = parse(text, AM_FUNCS)
+    d = alertmanager()
+    parsed = parse(text, d.funcs)
     if parsed.error is None:
         return []
     return [_in_file(Finding(
         ERROR, "bad-template-file",
         f"Template file {name}, line {line_of(text, parsed.error.pos)}: "
-        f"{parsed.error.message}. Alertmanager refuses to load a config that loads this file.",
+        f"{_message(parsed.error, d)}. Alertmanager refuses to load a config that loads this "
+        f"file.",
     ), Source("", name, text, path), parsed.error.pos)]
 
 

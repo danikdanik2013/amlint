@@ -21,6 +21,8 @@ on:
       - amlint/why.py
       - amlint/values.py
       - amlint/keys.py
+      - amlint/templates.py
+      - amlint/target.py
       - tests/differential/**
       - scripts/fetch_alertmanager.py
       - scripts/differential.sh
@@ -40,6 +42,8 @@ on:
       - amlint/why.py
       - amlint/values.py
       - amlint/keys.py
+      - amlint/templates.py
+      - amlint/target.py
       - tests/differential/**
       - scripts/fetch_alertmanager.py
       - scripts/differential.sh

@@ -21,6 +21,9 @@ import warnings
 from functools import lru_cache
 from typing import Dict, FrozenSet, Generator, Iterable, List, Optional, Set, Tuple
 
+from .target import current
+from .target import name as version_name
+
 ERROR = "error"      # config is broken: alerts will be lost
 WARN = "warn"        # almost certainly not what you intended
 INFO = "info"        # suspicious, worth a look
@@ -105,7 +108,8 @@ def route_cycle(route, path: str = "route") -> Optional[Tuple[str, str]]:
 # so checks compare `match: {sev: crit}` and `matchers: [sev="crit"]` as the same thing.
 #
 # Alertmanager reads each `matchers:` entry with two parsers ("fallback" mode, the
-# default): the classic one (labels.ParseMatchers) whenever it can parse the whole entry,
+# default; target.py has the others): the classic one (labels.ParseMatchers) whenever it can
+# parse the whole entry,
 # even where the UTF-8 one would read it differently, and the UTF-8 one (matcher/parse)
 # only when the classic one fails, e.g. on a quoted label name such as "service.name".
 # Both are mirrored below, quirks included: the classic parser strips one leading "{" and
@@ -311,18 +315,22 @@ def _utf8_matchers(entry: str) -> Optional[List[Matcher]]:
     return out
 
 
-@lru_cache(maxsize=4096)
 def _parse_matcher_entry(entry: str) -> Optional[Tuple[Matcher, ...]]:
     """One `matchers:` entry as Alertmanager reads it; None if it rejects the entry. An
     invalid regex makes a parser fail too, so where neither reading works the classic one
     is kept, and check_bad_regex reports it."""
+    return _read_entry(entry, current().matchers)
+
+
+@lru_cache(maxsize=4096)
+def _read_entry(entry: str, mode: str) -> Optional[Tuple[Matcher, ...]]:
     def ok(matchers):
         return not any(op in ("=~", "!~") and _regex_problem(v) for _, op, v in matchers)
 
-    classic = _classic_matchers(entry)
+    classic = _classic_matchers(entry) if mode != "utf8-strict" else None
     if classic is not None and ok(classic):
         return tuple(classic)
-    utf8 = _utf8_matchers(entry)
+    utf8 = _utf8_matchers(entry) if mode != "classic" else None
     if utf8 is not None and ok(utf8):
         return tuple(utf8)
     found = classic if classic is not None else utf8
@@ -782,7 +790,8 @@ def check_bad_match_label(cfg: dict) -> List[Finding]:
                 f"([a-zA-Z_][a-zA-Z0-9_]*), the only kind {key}: takes, so Alertmanager "
                 f"will reject this config."
             )
-            if where != "route":  # the root route takes no matchers at all
+            # the root route takes no matchers at all, and in classic mode no name is quoted
+            if where != "route" and current().matchers != "classic":
                 op = "=~" if key.endswith("_re") else "="
                 entry = _go_quote(name) + op + _go_quote(value)
                 entry = entry.replace("'", "''")  # in a single-quoted YAML scalar
@@ -791,7 +800,39 @@ def check_bad_match_label(cfg: dict) -> List[Finding]:
                     f"can be any UTF-8 text."
                 )
             out.append(Finding(ERROR, "bad-match-label", msg, where))
+    out.extend(_bad_label_names(cfg))
     return out
+
+
+def _bad_label_names(cfg: dict) -> Generator[Finding, None, None]:
+    """The names in group_by:, in the labels: of a route and in equal: that Alertmanager refuses.
+    By default any text is a label name there. In classic mode, and in an older Alertmanager,
+    only a classic one is."""
+    target = current()
+    classic = target.matchers == "classic"
+    places = []
+    route = cfg.get("route")
+    for node, path in _walk_routes(route) if isinstance(route, dict) else ():
+        labels = node.get("labels")
+        places += [(node.get("group_by"), f"{path}.group_by", "group_by", classic),
+                   (list(labels) if isinstance(labels, dict) else (), f"{path}.labels", "labels",
+                    classic)]
+    for i, rule in _dict_items(cfg.get("inhibit_rules")):
+        places.append((rule.get("equal"), f"inhibit_rules[{i}].equal", "equal",
+                       classic or target.lacks(28)))
+    for names, where, key, strict in places:
+        for name in map(_scalar, names if isinstance(names, (list, tuple)) else ()):
+            if not name and key == "labels":
+                yield Finding(ERROR, "bad-match-label", "labels has an empty label name, so "
+                              "Alertmanager will reject this config.", where)
+            elif strict and name and not (name == "..." and key == "group_by"
+                                          or _LEGACY_LABEL_NAME.fullmatch(name)):
+                who = ("In classic mode Alertmanager" if target.mode == "classic" else
+                       f"Alertmanager {version_name(target.version)}")
+                yield Finding(ERROR, "bad-match-label",
+                              f"{key} has the label name '{name}'. {who} takes only classic label "
+                              f"names ([a-zA-Z_][a-zA-Z0-9_]*), so it will reject this config.",
+                              where)
 
 
 def _matcher_entries(cfg: dict) -> Generator[Tuple[str, str, str], None, None]:
@@ -803,13 +844,43 @@ def _matcher_entries(cfg: dict) -> Generator[Tuple[str, str, str], None, None]:
             yield where, prefix + "matchers", _scalar(item)
 
 
+def _as_by_default(entry: str) -> Optional[str]:
+    """An entry that UTF-8 strict mode also reads the way Alertmanager reads `entry` by default,
+    or None if it doesn't read that."""
+    written = [written_matcher(*m) for m in _read_entry(entry, "fallback") or ()]
+    return ", ".join(written) if written and all(written) else None
+
+
 # CHECK 31: a matchers: entry neither of Alertmanager's matcher parsers can read
 def check_bad_matcher(cfg: dict) -> List[Finding]:
+    """And in UTF-8 strict mode, an entry that means something else than it does by default."""
     out: List[Finding] = []
+    target = current()
+    strict = target.matchers == "utf8-strict"
+    mode = {"utf8-strict": " in UTF-8 strict mode", "classic": " in classic mode"}.get(
+        target.mode, "")
     for where, key, entry in _matcher_entries(cfg):
-        if _parse_matcher_entry(entry) is not None:
+        read = _parse_matcher_entry(entry)
+        rewritten = _as_by_default(entry) if strict else None
+        if read is not None:
+            if rewritten and read != _read_entry(entry, "fallback"):
+                out.append(Finding(
+                    WARN, "bad-matcher",
+                    f"{key} entry '{entry}' has escapes that UTF-8 strict mode reads like a Go "
+                    f"string, so it matches something else than by default. Write {rewritten} "
+                    f"to keep what it matches by default.",
+                    where,
+                ))
             continue
-        if entry.lstrip("{ \t\n\f\r").startswith('"'):
+        if rewritten:
+            if entry.endswith("}") and not entry.startswith("{"):  # see check_stripped_brace
+                rewritten = _as_by_default("{" + entry + "}") or rewritten
+            hint = f"Write {rewritten}."
+        elif target.matchers == "classic" and _utf8_matchers(entry) is not None:
+            hint = ("Quoted label names, and others than letters, digits and _, need Alertmanager "
+                    "0.27." if target.mode != "classic" else
+                    "There a label name has only letters, digits and _, and no quotes.")
+        elif entry.lstrip("{ \t\n\f\r").startswith('"'):
             hint = (
                 "With a quoted label name Alertmanager reads the entry with its UTF-8 "
                 "parser, where values are Go strings: quote them and double each "
@@ -822,7 +893,7 @@ def check_bad_matcher(cfg: dict) -> List[Finding]:
             )
         out.append(Finding(
             ERROR, "bad-matcher",
-            f"{key} entry '{entry}' is not a matcher Alertmanager can parse, so it will "
+            f"{key} entry '{entry}' is not a matcher Alertmanager can parse{mode}, so it will "
             f"reject this config. {hint}",
             where,
         ))
@@ -1587,8 +1658,11 @@ def written_matcher(label: str, op: str, value: str) -> Optional[str]:
         entry = f"{label}{op}{quote(value)}"
         if _classic_matchers(entry) == want and _utf8_matchers(entry) == want:
             return entry
-    entry = f"{label}{op}{_classic_quote(value)}"
-    return entry if _parse_matcher_entry(entry) == tuple(want) else None
+    for quote in (_classic_quote, _go_quote):  # read the same way at least now
+        entry = f"{label}{op}{quote(value)}"
+        if _parse_matcher_entry(entry) == tuple(want):
+            return entry
+    return None
 
 
 def legacy_matchers(node: dict, prefix: str = "") -> Optional[List[str]]:
@@ -1885,6 +1959,9 @@ def check_plaintext_secrets(cfg: dict) -> List[Finding]:
         if file_field == "$__file":
             how = ("Grafana's provisioning can read it from the environment or a file instead: "
                    "$__env{VAR} or $__file{/path/to/secret}.")
+        elif file_field and since and current().lacks(int(since.split(".")[1])):
+            how = (f"Alertmanager {since} and later can read it from {file_field}. Until then keep "
+                   f"this config where secrets belong, such as a Kubernetes Secret.")
         elif file_field:
             newer = f" (Alertmanager {since} and later)" if since else ""
             how = (f"Put it in a file Alertmanager can read and set {file_field}{newer} to "
@@ -2209,9 +2286,9 @@ def lint(cfg: dict, ignore=None, severity=None, only=None, basedir=None,
     from .templates import check_templates, template_sources  # builds on this module
     sources = template_sources(cfg, None if template_files is not None else basedir,
                                template_files, template_texts)
-    from .templates import ALERTMANAGER, GRAFANA
+    from .templates import GRAFANA, alertmanager
     grafana = template_files is not None and getattr(template_files, "grafana", False)
-    findings.extend(check_templates(cfg, sources, GRAFANA if grafana else ALERTMANAGER))
+    findings.extend(check_templates(cfg, sources, GRAFANA if grafana else alertmanager()))
     if rules is not None:
         from .rules import check_rules  # imported here: rules.py builds on this module
         findings.extend(check_rules(cfg, rules))

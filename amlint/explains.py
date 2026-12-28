@@ -112,7 +112,8 @@ receivers:
             "Alertmanager reads its config strictly: with a key it doesn't know, it refuses to "
             "load the whole config. amlint knows every key up to Alertmanager 0.35 and says "
             "which one you probably meant, or where the key goes. The other checks go on as if "
-            "it were spelled right."
+            "it were spelled right. With --alertmanager-version it also reports keys that are "
+            "too new for your Alertmanager."
         ),
         "bad": """\
 route:
@@ -306,7 +307,7 @@ routes:
     },
 
     "bad-matcher": {
-        "level": "error",
+        "level": "error (warn for one that UTF-8 strict mode reads differently)",
         "summary": "A matchers: entry that neither of Alertmanager's matcher parsers can read.",
         "why": (
             "Alertmanager reads each matchers: / source_matchers: / target_matchers: entry "
@@ -317,7 +318,8 @@ routes:
             "quote, a comma or brace in a bare value, and in an entry with a quoted label "
             "name (\"service.name\"=...), where values are Go strings, a regex escape like "
             "\\. that Go doesn't know. amtool catches it too; amlint names the entry and "
-            "the route or rule it is in."
+            "the route or rule it is in. If your Alertmanager runs in classic or UTF-8 strict "
+            "mode, tell amlint with --matcher-mode."
         ),
         "bad": """\
 routes:

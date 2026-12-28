@@ -48,6 +48,7 @@ fix a finding, run `amlint explain <check>`, for example `amlint explain unreach
 | See whether Alertmanager runs the config in your repository | `amlint diff http://alertmanager:9093 alertmanager.yml` | [Usage](usage.md#running) |
 | See why an alert that fires pages nobody | `amlint why http://alertmanager:9093 alertname=DiskFull` | [Usage](usage.md#why) |
 | Catch routes for alerts that don't exist | `amlint check … --rules 'rules/*.yml'` | [Prometheus rules](checks/rules.md) |
+| Check for the Alertmanager you run, not the newest | `amlint check … --alertmanager-version 0.32` | [Usage](usage.md#alertmanager-version) |
 | Make sure every critical alert pages somebody | `amlint check …` with `policies:` in `.amlint.yml` | [Usage](usage.md#policies) |
 | Rewrite deprecated `match:` syntax as `matchers:` | `amlint fix alertmanager.yml` | [Usage](usage.md#fix) |
 | Lint a Secret, Helm values or Mimir config | `amlint check alertmanager-secret.yaml` | [Kubernetes, Grafana & Mimir](kubernetes.md) |

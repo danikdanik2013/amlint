@@ -119,6 +119,7 @@ assistants can read [llms.txt](https://danikdanik2013.github.io/amlint/llms.txt)
 | Look at the route tree | `amlint tree alertmanager.yml` |
 | Draw the route tree as a Mermaid diagram | `amlint tree alertmanager.yml --format mermaid` |
 | Catch routes for alerts that don't exist | `amlint check alertmanager.yml --rules 'rules/*.yml'` |
+| Check for the Alertmanager you run, not the newest | `amlint check alertmanager.yml --alertmanager-version 0.32` |
 | Make sure every critical alert pages somebody | `amlint check alertmanager.yml` with [`policies:`](https://danikdanik2013.github.io/amlint/usage/#policies) in `.amlint.yml` |
 | Lint what you deploy to Kubernetes | `amlint check alertmanager-secret.yaml` or `kubectl kustomize deploy/ \| amlint check -` |
 | Rewrite deprecated `match:` syntax as `matchers:` | `amlint fix alertmanager.yml` |

@@ -55,6 +55,14 @@
   reports keys that Alertmanager doesn't have, for which it refuses to load the config, and says
   what you probably meant: `reciever` is `receiver`, and `send_resolved` goes in an entry of the
   receiver. It knows every key of Alertmanager 0.35.1, compared with the real `amtool`.
+- `--alertmanager-version 0.32`, or `alertmanager_version` in `.amlint.yml`, checks for
+  [the Alertmanager you run](https://danikdanik2013.github.io/amlint/usage/#alertmanager-version),
+  from 0.24 on: its keys, template functions, time intervals and label names. With the address of a
+  running Alertmanager amlint uses that one's version, so `diff` also warns when your file is too new
+  for it.
+- `--matcher-mode utf8-strict` or `classic`, or `matcher_mode` in `.amlint.yml`, reads matchers the way
+  Alertmanager does [in that mode](https://danikdanik2013.github.io/amlint/usage/#matcher-mode). It
+  also shows what to change before you turn UTF-8 strict mode on.
 - Values of the `alertmanager` Helm chart, with the config under a top-level `config:`, are read
   and merged over [the chart's defaults](https://danikdanik2013.github.io/amlint/kubernetes/#alertmanager-chart-values).
 - [Policies](https://danikdanik2013.github.io/amlint/usage/#policies): your team's own rules, under
@@ -75,6 +83,7 @@
   or turn a remark such as `description:` into a YAML comment.
 
 ### Fixed
+- An empty label name in the `labels:` of a route, which Alertmanager refuses, wasn't reported.
 - Values of the `prometheus` Helm chart were merged over the defaults of kube-prometheus-stack, so
   amlint reported an undefined `null` receiver that this chart doesn't have.
 - A value of the wrong type, such as `receiver: [default]`, ended `amlint check` and other commands

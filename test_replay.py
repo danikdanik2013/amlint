@@ -1580,7 +1580,7 @@ def test_replay_on_a_running_alertmanager(prometheus, files, capsys, monkeypatch
 
     def fetch(url, login):
         logins.append((url, login.headers, login.hint))
-        return files.old
+        return live.Running(files.old, "0.35.1")
     monkeypatch.setattr(live, "fetch", fetch)
     prometheus.fire("2026-12-20 03:05", alertname="A")
     files(old="route: {receiver: a}\nreceivers: [{name: a, webhook_configs: [{url: 'http://a'}]}]\n")

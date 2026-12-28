@@ -161,12 +161,13 @@ AMLINT_DIFF_SEED=7 AMLINT_DIFF_EXAMPLES=2000 scripts/differential.sh -x   # expl
 Alertmanager releases and the newest, on pull requests and pushes to `main` that touch
 `amlint/routing.py`, `linter.py`, `goyaml.py`, `formats.py`, `explains.py`,
 `timeintervals.py`, `notifications.py`, `replay.py`, `live.py`, `why.py`, `values.py`,
-`keys.py` or the differential tests.
+`keys.py`, `templates.py`, `target.py` or the differential tests.
 It also runs weekly with a fresh seed and more examples, and you can start it by hand with a seed of
 your choice.
 
 When a newer Alertmanager is out, `.github/workflows/alertmanager-release.yml` fails every
-week until it is tested. Read its release notes for what amlint should follow, add it to the
+week until it is tested. Read its release notes for what amlint should follow, raise `LATEST` in
+`amlint/target.py`, mark what is new with its version in `keys.py` and `templates.py`, add it to the
 matrix in `differential.yml` with its sha256, and update the versions on the fidelity page
 and in the README.
 

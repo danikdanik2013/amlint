@@ -15,8 +15,9 @@ Inside `{{ range .Alerts }}`, the dot is one alert: `.Labels`, `.Annotations`,
 `.StartsAt`, `.EndsAt`, `.GeneratorURL`, `.Fingerprint`. `$` is always the notification.
 
 amlint parses templates the way Alertmanager does, with the functions Alertmanager 0.35
-defines. An older Alertmanager has fewer, such as no `addDuration` before 0.35, and refuses
-a template file that uses one; amlint doesn't report that. Template files are read next to
+defines. An older one has fewer, such as no `addDuration` before 0.35, and refuses a template
+file that uses one. amlint reports that if you give it
+[your version](../usage.md#alertmanager-version). Template files are read next to
 the config file (relative `templates:` paths), or from the Secret, Helm `templateFiles` or
 Mimir `template_files` they ship in. When some file can't be read (an absolute path into the
 Alertmanager container), the templates the fields call aren't looked up.
