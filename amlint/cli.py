@@ -1131,6 +1131,21 @@ def _replay_side(cfg: dict, which: str, path: str):
     return side
 
 
+def _login(args):
+    """The login for Prometheus from --http-config and --header; None after printing why not."""
+    from .httpconfig import HTTPConfigError, Login, load
+    login = Login()
+    if args.http_config:
+        try:
+            login = load(args.http_config)
+        except HTTPConfigError as e:
+            err_console.print(f"[red]Cannot use the login[/red] ({escape(args.http_config)}): "
+                              f"{escape(str(e))}", soft_wrap=True)
+            return None
+    login.headers.update((name.lower(), value) for name, value in args.header or ())
+    return login
+
+
 def _read_history(args):
     """The alerts that fired, from Prometheus or a file; None after printing why not."""
     from .history import HistoryError, fetch, parse
@@ -1143,11 +1158,14 @@ def _read_history(args):
             err_console.print(f"[red]Cannot read the alert history[/red] "
                               f"({escape(args.history)}): {escape(str(why))}", soft_wrap=True)
             return None
+    login = _login(args)
+    if login is None:
+        return None
     days = args.days or _REPLAY_DAYS
     try:
         with err_console.status("Reading the alert history from Prometheus") as status:
             history, warnings = fetch(
-                args.prometheus, days, args.step or _REPLAY_STEP,
+                args.prometheus, days, args.step or _REPLAY_STEP, login=login,
                 progress=lambda done, total: status.update(
                     f"Reading the alert history from Prometheus: {done} of {total} queries done"))
     except HistoryError as e:
@@ -1338,6 +1356,8 @@ def _cmd_replay(args) -> int:
         problem = "--export writes what --prometheus returns, so it doesn't go with --history"
     elif args.history and (args.days or args.step):
         problem = "--days and --step go with --prometheus: a file has its own period and step"
+    elif args.history and (args.header or args.http_config):
+        problem = "--header and --http-config go with --prometheus: a file needs no login"
     elif args.old and not args.new:
         problem = "give two configs, the old one first"
     elif not args.old and not args.export:
@@ -1493,6 +1513,14 @@ def _step(value: str) -> int:
     return int(seconds)
 
 
+def _header(value: str):
+    from .httpconfig import HTTPConfigError, parse_header
+    try:
+        return parse_header(value)
+    except HTTPConfigError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None  # which doesn't show the value
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(
         prog="amlint",
@@ -1561,6 +1589,12 @@ def main(argv=None):
     prp.add_argument("--step", type=_step, metavar="DURATION",
                      help="how often to look for firing alerts; shorter ones can be missed "
                           "(default: 1m)")
+    prp.add_argument("--header", type=_header, action="append", metavar="'NAME: VALUE'",
+                     help="send this header to Prometheus, for a login or a tenant; can be "
+                          "repeated")
+    prp.add_argument("--http-config", dest="http_config", metavar="FILE",
+                     help="log in to Prometheus as this file says: the HTTP client config "
+                          "amtool and promtool read with --http.config.file")
     prp.add_argument("--export", metavar="FILE",
                      help="also save the alerts to this file, for --history; without configs, "
                           "only save them")

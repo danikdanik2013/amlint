@@ -18,6 +18,10 @@
   see what a new `group_by`, `group_wait`, `group_interval` or `repeat_interval` does to your
   Slack channel or pager. The simulation of grouping and timings is tested against a real
   Alertmanager 0.33.1, 0.34.2 and 0.35.1.
+- `amlint replay` can [log in](https://danikdanik2013.github.io/amlint/usage/#replay-login) to
+  Prometheus, Mimir or Grafana Cloud. `--header` sends a token or a tenant such as
+  `X-Scope-OrgID`. `--http-config` reads the file `amtool` and `promtool` take as
+  `--http.config.file`, with passwords, tokens, a private CA and client certificates.
 
 ### Fixed
 - Editor docs: Cursor, VSCodium and Gitpod get the VS Code extension from
