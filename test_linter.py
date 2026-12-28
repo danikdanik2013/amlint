@@ -7706,7 +7706,7 @@ def test_a_secret_file_the_alertmanager_cannot_read_yet(tmp_path, monkeypatch, c
     monkeypatch.chdir(tmp_path)
     (tmp_path / "am.yml").write_text(
         "route: {receiver: a}\nreceivers: [{name: a, telegram_configs: [{chat_id: 1, "
-        "bot_token: '110201543:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw'}]}]\n")
+        f"bot_token: '{TELEGRAM_TOKEN}'}}]}}]\n")
 
     def advice(*argv):
         _, out, _ = _main(capsys, "check", "am.yml", "--only", "plaintext-secret", *argv,
