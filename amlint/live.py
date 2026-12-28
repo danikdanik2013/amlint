@@ -1,11 +1,15 @@
-"""The config a running Alertmanager has loaded, from its API (GET /api/v2/status).
+"""What a running Alertmanager says in its API: the config it has loaded (GET /api/v2/status), and
+the alerts that fire.
 
-That isn't the text of its file. Alertmanager writes out what it has in memory: with every default
-filled in, without comments, with <secret> for each secret and with absolute paths of the template
-files. Its web UI shows the same text on the Status page.
+The config isn't the text of its file. Alertmanager writes out what it has in memory: with every
+default filled in, without comments, with <secret> for each secret and with absolute paths of the
+template files. Its web UI shows the same text on the Status page.
 """
 
-from typing import Dict, List
+import re
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Dict, List, Optional
 from urllib.parse import urlsplit
 
 from .httpconfig import Login, RequestError, get_json, server_address
@@ -15,25 +19,74 @@ API = "/api/v2/status"
 TIMEOUT = 30  # seconds
 
 
+@dataclass(frozen=True)
+class Silence:
+    id: str
+    created_by: str = ""
+    comment: str = ""
+    ends_at: Optional[datetime] = None
+
+
+@dataclass
+class Alert:
+    """A firing alert, and what Alertmanager says keeps it from every receiver."""
+    labels: Dict[str, str]
+    starts_at: datetime
+    silenced_by: List[Silence]
+    inhibited_by: List[Dict[str, str]]  # labels of firing alerts, {} for one that just ended
+
+
 def fetch(url: str, login: Login) -> str:
     """The config of the Alertmanager at `url`, which can also be a page of its web UI.
     RequestError if it can't be read."""
+    address, doc = _get(url, API, login)
+    config = doc.get("config") if isinstance(doc, dict) else None
+    text = config.get("original") if isinstance(config, dict) else None
+    if not isinstance(text, str):
+        raise _unexpected(address)
+    return text
+
+
+def alerts(url: str, login: Login) -> List[Alert]:
+    """The alerts that fire at the Alertmanager at `url`. RequestError if they can't be read."""
+    address, found = _get(url, "/api/v2/alerts", login)
+    try:
+        silences = {}
+        if any(a["status"]["silencedBy"] for a in found):
+            silences = {s["id"]: Silence(s["id"], s["createdBy"], s["comment"], _time(s["endsAt"]))
+                        for s in _get(url, "/api/v2/silences", login)[1]}
+        labels = {a["fingerprint"]: a["labels"] for a in found}
+        # a silence or an alert that isn't there any more has just ended
+        return [Alert(a["labels"], _time(a["startsAt"]),
+                      [silences.get(i, Silence(i)) for i in a["status"]["silencedBy"] or ()],
+                      [labels.get(i, {}) for i in a["status"]["inhibitedBy"] or ()])
+                for a in found]
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise _unexpected(address) from None
+
+
+def _time(text: str) -> datetime:
+    """A time as Go writes it, to the second."""
+    return datetime.fromisoformat(re.sub(r"\.\d+", "", text).replace("Z", "+00:00"))
+
+
+def _unexpected(address: str) -> RequestError:
+    return RequestError(f"{address} didn't answer like Alertmanager's API")
+
+
+def _get(url: str, path: str, login: Login):
+    """The address of the Alertmanager at `url`, and the JSON at `path` of its API."""
     address = server_address(url.partition("#")[0], "Alertmanager", "http://alertmanager:9093")
     if address.endswith(API):
         address = address[:-len(API)]
     try:
-        doc = get_json(login, address + API, address, "Alertmanager", TIMEOUT)
+        return address, get_json(login, address + path, address, "Alertmanager", TIMEOUT)
     except RequestError as e:
         if e.status != 404:
             raise
         hint = "Check the path in the address" if urlsplit(address).path else \
             f"If Alertmanager is below a path there, add it, as in {address}/alertmanager"
         raise RequestError(f"{address} has no Alertmanager API (HTTP 404). {hint}") from None
-    config = doc.get("config") if isinstance(doc, dict) else None
-    text = config.get("original") if isinstance(config, dict) else None
-    if not isinstance(text, str):
-        raise RequestError(f"{address} didn't answer like Alertmanager's API")
-    return text
 
 
 def restore_empty_regexes(cfg: dict) -> None:

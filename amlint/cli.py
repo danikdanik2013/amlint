@@ -45,7 +45,9 @@ from .linter import (
     INFO,
     WARN,
     _dict_items,
+    _matchers,
     _parse_duration,
+    _receivers,
     _scalar,
     _split_matchers,
     _unquote,
@@ -189,16 +191,20 @@ def _load_config(path, input_format=None, matcher_strategy=None, login=None):
     if not is_url(path):
         return _load_input(path, _read(path), input_format, matcher_strategy)
     from . import live
-    from .httpconfig import RequestError
-    try:
-        content = live.fetch(path, login)
-    except RequestError as e:
-        err_console.print(f"[red]Cannot read the running config:[/red] {escape(str(e))}",
-                          soft_wrap=True)
-        sys.exit(2)
+    content = _ask("the running config", live.fetch, path, login)
     loaded = _load_input(path, content, "alertmanager")
     live.restore_empty_regexes(loaded.cfg)
     return loaded
+
+
+def _ask(what: str, request, url, login):
+    """The answer of a running Alertmanager to a request of live.py. Exits 2 if there is none."""
+    from .httpconfig import RequestError
+    try:
+        return request(url, login)
+    except RequestError as e:
+        err_console.print(f"[red]Cannot read {what}:[/red] {escape(str(e))}", soft_wrap=True)
+        sys.exit(2)
 
 
 def _input_options(args, *paths) -> dict:
@@ -621,16 +627,24 @@ def _route_match_json(m) -> dict:
     return out
 
 
-def _cmd_route(args) -> int:
+def _label_arguments(items):
+    """Arguments such as team=infra as a dict, or None after printing which one is wrong."""
     labels = {}
-    for item in args.labels:
+    for item in items:
         name, sep, value = item.partition("=")
         if not sep or not name.strip():
             err_console.print(
                 f"[red]Invalid label[/red] '{escape(item)}': expected label=value"
             )
-            return 2
+            return None
         labels[name.strip()] = value
+    return labels
+
+
+def _cmd_route(args) -> int:
+    labels = _label_arguments(args.labels)
+    if labels is None:
+        return 2
     firing = []
     for item in args.firing or []:
         alert = _parse_label_set(item)
@@ -770,6 +784,216 @@ def _cmd_route(args) -> int:
         console.print(f"  [dim]Not inhibited by the {len(firing)} firing {noun}.[/dim]")
     console.print()
     return 0
+
+
+_MAX_ANSWERS = 10  # of `amlint why`, in text
+
+
+def _cmd_why(args) -> int:
+    from datetime import datetime, timezone
+
+    from . import live, why
+    wanted = _label_arguments(args.labels)
+    if wanted is None:
+        return 2
+    if not is_url(args.url):
+        err_console.print(f"[red]Cannot ask {escape(args.url)}:[/red] amlint why needs the address "
+                          f"of a running Alertmanager, such as http://alertmanager:9093. For a "
+                          f"file, amlint route shows who gets an alert", soft_wrap=True)
+        return 2
+    login = _login(args)
+    if login is None:
+        return 2
+    loaded = _load_config(args.url, login=login)
+    router, inhibitor = _router(loaded.cfg), _inhibitor(loaded.cfg)
+    schedule = _schedule(loaded.cfg, args.url)
+    if router is None or inhibitor is None or schedule is None:
+        return 2
+    if args.receiver:
+        names = [_scalar(r.get("name")) for r in _receivers(loaded.cfg)]
+        if args.receiver not in names:
+            close = difflib.get_close_matches(args.receiver, names, n=1)
+            hint = f". Did you mean '{escape(close[0])}'?" if close else ""
+            err_console.print(f"[red]No receiver '{escape(args.receiver)}'[/red] in the running "
+                              f"config{hint}", soft_wrap=True)
+            return 2
+    alerts = _ask("the alerts", live.alerts, args.url, login)
+    now = datetime.now(timezone.utc)
+    answers = why.explain([a for a in alerts if not why.differences(wanted, a.labels)],
+                          loaded.cfg, router, inhibitor, schedule, now, args.receiver)
+    nodes = {path: node for node, path in _walk_routes(loaded.cfg["route"])}
+
+    def failed(detour) -> list:
+        """(route, matcher, its label) for each matcher that the alert doesn't match."""
+        matchers = [(path, _matchers(nodes[path])[i]) for path, i in detour.failed]
+        return [(path, f'{name}{op}"{value}"', name) for path, (name, op, value) in matchers]
+
+    if args.format == "json":
+        def at(where) -> dict:
+            line, col = loaded.locate(where)
+            return {"line": line, "column": col}
+        doc = {"alerts": [{
+            "labels": a.alert.labels,
+            "starts_at": a.alert.starts_at.isoformat(),
+            "similar": a.similar,
+            "silenced_by": [{"id": s.id, "created_by": s.created_by, "comment": s.comment,
+                             "ends_at": s.ends_at and s.ends_at.isoformat()}
+                            for s in a.alert.silenced_by],
+            "inhibited_by": [_inhibition_json(i, loaded) if i.rule else
+                             {"rule": None, "line": None, "column": None, "source": i.source}
+                             for i in a.inhibited_by],
+            "routes": [{"path": list(w.match.path), "receiver": w.match.receiver,
+                        "held": w.held and {"reason": w.held.reason,
+                                            "time_intervals": list(w.held.intervals)},
+                        "new": w.new} for w in a.ways],
+            "notified": a.notified,
+            **({"not_routed": [{
+                "route": d.route, **at(d.route), "taken_by": d.taken_by,
+                "failed": [{"route": path, "matcher": text, "value": a.alert.labels.get(name)}
+                           for path, text, name in failed(d)],
+            } for d in a.detours]} if args.receiver else {}),
+        } for a in answers]}
+        if not answers:
+            doc["closest"] = [{"labels": a.labels, "differs": names}
+                              for a, names in why.closest(alerts, wanted)]
+        print(json.dumps(doc, ensure_ascii=False, indent=2))
+        return 0 if answers else 1
+
+    console.print()
+    if not answers:
+        _print_no_such_alert(alerts, wanted, args.url)
+        return 1
+    for n, answer in enumerate(answers[:_MAX_ANSWERS]):
+        if n:
+            console.print(Rule(style="dim"))
+        _print_answer(answer, loaded, now, args, failed)
+    left = sum(1 + a.similar for a in answers[_MAX_ANSWERS:])
+    if left:
+        console.print(f"  [dim]…and {left} more alert{'s' if left != 1 else ''}. Add labels to "
+                      f"choose one.[/dim]\n")
+    return 0
+
+
+def _print_no_such_alert(alerts, wanted, url) -> None:
+    from . import why
+    console.print(f"  [bold yellow]No alert with these labels fires[/bold yellow] in "
+                  f"{escape(_display(url))}.\n", soft_wrap=True)
+    name = why.similar_name(alerts, wanted)
+    close = why.closest(alerts, wanted)
+    if not alerts:
+        console.print("  No alert fires there at all.")
+    elif close:
+        console.print("  The closest ones:")
+        for alert, names in close:
+            differs = ", ".join(f"{n}={alert.labels[n]}" if alert.labels.get(n) else f"no {n}"
+                                for n in names)
+            console.print(f"    {escape(_format_labels(alert.labels))}  [dim]has "
+                          f"{escape(differs)}[/dim]", soft_wrap=True)
+    elif name:
+        console.print(f"  Did you mean alertname={escape(name)}?")
+    console.print("\n  [dim]Alertmanager only knows alerts that fire now. Prometheus sends one "
+                  "once its for: has passed, with external_labels added and "
+                  "alert_relabel_configs applied.\n  For alerts that are over, see amlint "
+                  "replay.[/dim]\n", soft_wrap=True)
+
+
+def _print_answer(a, loaded, now, args, failed) -> None:
+    from .history import rough_duration
+    from .timeintervals import describe
+
+    def utc(when) -> str:
+        return describe(when.astimezone(now.tzinfo))
+
+    alert, age = a.alert, max(0, (now - a.alert.starts_at).total_seconds())
+    console.print(f"  [bold]Alert[/bold]   {escape(_format_labels(alert.labels))}", soft_wrap=True)
+    if a.similar:
+        console.print(f"          [dim]and {a.similar} more alert{'s' if a.similar != 1 else ''} "
+                      f"with the same answer[/dim]")
+    console.print(f"  [bold]Firing[/bold]  since {utc(alert.starts_at)}, for "
+                  f"{rough_duration(age) or '0s'}", soft_wrap=True)
+    console.print()
+    for s in alert.silenced_by:
+        text = "by a silence that has just ended"
+        if s.ends_at:
+            left = rough_duration(max(0, (s.ends_at - now).total_seconds())) or "0s"
+            text = f"until {utc(s.ends_at)}, for another {left}, by {s.created_by}" + (
+                f": {' '.join(s.comment.split())}" if s.comment else "")
+        console.print(f"  [bold yellow]Silenced[/bold yellow]   {escape(text)}", soft_wrap=True)
+    for i in a.inhibited_by:
+        text = "by an alert that has just ended"
+        if i.source:
+            text = f"while {_format_labels(i.source)} fires"
+        if i.rule:
+            where = position(_display(args.url), *loaded.locate(i.rule))
+            text = f"by {i.rule} ({where}) {text}"
+        console.print(f"  [bold yellow]Inhibited[/bold yellow]  {escape(text)}", soft_wrap=True)
+    if alert.silenced_by or a.inhibited_by:
+        console.print()
+
+    notified = a.notified
+    trails = [" → ".join(w.match.path) for w in a.ways]
+    trail_w = max(map(len, trails))
+    receiver_w = max(len(w.match.receiver or "") for w in a.ways)
+    for trail, w in zip(trails, a.ways):
+        opts, text = w.match.opts, ""
+        if w.held:
+            text = _missed_text(w.held, loaded, args.url)
+        elif notified and w.new:
+            text = (f"soon: within {opts.group_wait} (group_wait), or {opts.group_interval} "
+                    f"(group_interval) if its group was already sent")
+        elif notified:
+            text = f"notified, again every {opts.repeat_interval}"
+        receiver = w.match.receiver or ""
+        gap = " " * (receiver_w - len(receiver) + 3) if text else ""
+        style = "yellow" if w.held else "dim"
+        console.print(f"  [dim]{escape(trail.ljust(trail_w))}[/dim]   [bold]{escape(receiver)}"
+                      f"[/bold]{gap}[{style}]{escape(text)}[/{style}]", soft_wrap=True)
+    console.print()
+
+    if notified:
+        if not any(w.held for w in a.ways):
+            console.print("  [green]Nothing holds it back.[/green]")
+        if not all(w.new for w in a.ways if not w.held):
+            console.print("  [dim]If the first message never came, Alertmanager couldn't deliver "
+                          "it. See its log, or its metric "
+                          "alertmanager_notifications_failed_total.[/dim]", soft_wrap=True)
+    else:
+        while_ = " and ".join(
+            word for word, on in (("silenced", alert.silenced_by), ("inhibited", a.inhibited_by))
+            if on)
+        console.print("  [bold yellow]Nobody is notified"
+                      + (f" while it is {while_}" if while_ else "") + ".[/bold yellow]")
+    console.print()
+    if args.receiver:
+        _print_detours(a, loaded, args, failed)
+
+
+def _print_detours(a, loaded, args, failed) -> None:
+    receiver = escape(args.receiver)
+    if any(w.match.receiver == args.receiver for w in a.ways):
+        return
+    if not a.detours:
+        console.print(f"  No route leads to {receiver}.\n")
+        return
+    console.print(f"  [bold]Why not {receiver}[/bold]")
+    for d in a.detours[:3]:
+        where = position(_display(args.url), *loaded.locate(d.route))
+        console.print(f"    {escape(d.route)}  [dim]·  {escape(where)}[/dim]", soft_wrap=True)
+        for path, matcher, name in failed(d):
+            value = a.alert.labels.get(name)
+            has = f"has {name}={value}" if value else f"has no {name}"
+            subject = f"{path} " if path != d.route else ""
+            console.print(f"      {escape(f'{subject}needs {matcher}, but the alert {has}')}",
+                          soft_wrap=True)
+        if d.taken_by and d.taken_by.startswith(d.route + "."):
+            console.print(f"      {escape(d.taken_by)}, below it, takes the alert", soft_wrap=True)
+        elif d.taken_by:
+            console.print(f"      {escape(d.taken_by)} takes the alert first, and has no continue: "
+                          f"true", soft_wrap=True)
+    left = len(a.detours) - 3
+    if left > 0:
+        console.print(f"    [dim]…and {left} more route{'s' if left != 1 else ''}[/dim]")
+    console.print()
 
 
 _TEST_ASSERTIONS = ("expect", "receiver", "receivers", "drop")
@@ -1900,6 +2124,19 @@ def main(argv=None):
                          "follows, 'sunday 03:00' for the next one, or now")
     pr.add_argument("--format", choices=["text", "json"], default="text")
 
+    pw = sub.add_parser("why", parents=[server],
+                        help="show what holds a firing alert back in a running Alertmanager",
+                        description="Finds an alert that fires in a running Alertmanager, and "
+                                    "shows its route and what keeps it from each receiver: a "
+                                    "silence, an inhibition or a time interval. Exits 1 if no "
+                                    "such alert fires.")
+    pw.add_argument("url", help="the address of Alertmanager, such as http://alertmanager:9093")
+    pw.add_argument("labels", nargs="+", metavar="label=value",
+                    help="labels of the alert, e.g. alertname=HighLatency team=db")
+    pw.add_argument("--receiver", metavar="NAME",
+                    help="also show why the alert isn't routed to this receiver")
+    pw.add_argument("--format", choices=["text", "json"], default="text")
+
     ptst = sub.add_parser("test", parents=[inputs, server],
                           help="run routing unit tests against a config")
     ptst.add_argument("config", help="path to alertmanager.yml, or the address of a running "
@@ -1948,6 +2185,8 @@ def main(argv=None):
         return _cmd_tree(args)
     if args.cmd == "route":
         return _cmd_route(args)
+    if args.cmd == "why":
+        return _cmd_why(args)
     if args.cmd == "test":
         return _cmd_test(args)
     if args.cmd == "fix":

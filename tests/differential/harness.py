@@ -211,6 +211,14 @@ class Alertmanager:
     def alerts(self) -> List[dict]:
         return self._request("GET", "/api/v2/alerts")
 
+    def groups(self) -> List[dict]:
+        return self._request("GET", "/api/v2/alerts/groups")
+
+    def silence(self, matchers: List[dict], start, end, by: str, comment: str) -> None:
+        self._request("POST", "/api/v2/silences", {
+            "matchers": matchers, "startsAt": start.isoformat(), "endsAt": end.isoformat(),
+            "createdBy": by, "comment": comment})
+
     def settled_alerts(self, expected: int, timeout: float = 10.0) -> List[dict]:
         """GET /api/v2/alerts once all alerts are in and two reads 0.3s apart agree on
         each alert's inhibition, so the inhibitor has seen every firing alert."""

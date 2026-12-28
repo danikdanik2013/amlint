@@ -133,6 +133,7 @@ The script downloads an Alertmanager release (0.35.1 by default) into
 | `test_inhibition.py` | alerts POSTed to a running `alertmanager`: each one's `status.inhibitedBy` and receivers with amlint's simulation |
 | `test_notifications.py` | alerts that fire and resolve over 16 seconds, on a running `alertmanager` with timings of a second or so: every notification a webhook receiver gets with the ones amlint simulates |
 | `test_live.py` | each generated config with what a running `alertmanager` returns after loading it: `amlint diff` shows no change, and `amlint check` finds nothing new |
+| `test_why.py` | what `amlint why` says holds each alert back with the groups of a running `alertmanager`, for silences, inhibitions and time intervals together |
 
 Settings, as environment variables:
 
@@ -159,8 +160,9 @@ AMLINT_DIFF_SEED=7 AMLINT_DIFF_EXAMPLES=2000 scripts/differential.sh -x   # expl
 **In CI**, `.github/workflows/differential.yml` runs them against the last two minor
 Alertmanager releases and the newest, on pull requests and pushes to `main` that touch
 `amlint/routing.py`, `linter.py`, `goyaml.py`, `formats.py`, `explains.py`,
-`timeintervals.py`, `notifications.py`, `replay.py`, `live.py` or the differential tests. It also
-runs weekly with a fresh seed and more examples, and you can start it by hand with a seed of your choice.
+`timeintervals.py`, `notifications.py`, `replay.py`, `live.py`, `why.py` or the differential tests.
+It also runs weekly with a fresh seed and more examples, and you can start it by hand with a seed of
+your choice.
 
 When a newer Alertmanager is out, `.github/workflows/alertmanager-release.yml` fails every
 week until it is tested. Read its release notes for what amlint should follow, add it to the

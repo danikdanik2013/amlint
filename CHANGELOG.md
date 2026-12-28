@@ -47,6 +47,11 @@
   each alert, the timings and the inhibit rules. It shows a reload that failed, or a file that
   somebody edited on the server. The address also works in place of a config in `check`, `route`,
   `tree`, `test` and `replay`, with `--header` and `--http-config` for a login or a tenant.
+- `amlint why http://alertmanager:9093 alertname=DiskFull` shows
+  [why nobody was paged](https://danikdanik2013.github.io/amlint/usage/#why) for an alert that
+  fires: a silence and who made it, an inhibition and the alert behind it, a time interval, a
+  receiver without integrations, or a group that isn't due yet. `--receiver db-pager` explains why
+  the alert doesn't go there: the matcher that fails, or the route that takes it first.
 
 ### Changed
 - `amlint test` fails a case that has a key it doesn't know, with the line and the key you

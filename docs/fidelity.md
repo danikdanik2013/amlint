@@ -40,6 +40,7 @@ What this means for you:
 | **Inhibition** | whether amlint's inhibitor mutes each alert | `status.inhibitedBy` from `GET /api/v2/alerts` on a running `alertmanager`, after `POST /api/v2/alerts` |
 | **Notifications** | every notification amlint simulates: when it is sent, to which integration, for which group, and the firing and resolved alerts in it | the notifications a webhook receiver gets from a running `alertmanager` while alerts fire and resolve |
 | **A [running config](usage.md#running)** | `amlint diff` shows no change between a file and the Alertmanager that loaded it, and `amlint check` finds nothing there that it doesn't find in the file | the config from `GET /api/v2/status`, after each generated file is loaded |
+| **[`amlint why`](usage.md#why)** | what holds each alert back from each receiver | `mutedBy`, `silencedBy` and `inhibitedBy` from `GET /api/v2/alerts/groups`, for one config with every combination |
 | **`send_resolved` defaults** | whether each kind of integration sends resolved alerts | the loaded config from `GET /api/v2/status` |
 
 The inhibition test also compares each alert's receivers from the API, which is a second,
