@@ -55,6 +55,12 @@
   reports keys that Alertmanager doesn't have, for which it refuses to load the config, and says
   what you probably meant: `reciever` is `receiver`, and `send_resolved` goes in an entry of the
   receiver. It knows every key of Alertmanager 0.35.1, compared with the real `amtool`.
+- `amlint check --format gitlab` prints a
+  [GitLab Code Quality report](https://danikdanik2013.github.io/amlint/usage/#gitlab), so a merge
+  request shows which findings are new and which are fixed.
+- `amlint test --format junit` prints a
+  [JUnit report](https://danikdanik2013.github.io/amlint/usage/#junit) for GitLab, Jenkins and other
+  CI servers. Each failed case says what it expected and which routes matched.
 - `--alertmanager-version 0.32`, or `alertmanager_version` in `.amlint.yml`, checks for
   [the Alertmanager you run](https://danikdanik2013.github.io/amlint/usage/#alertmanager-version),
   from 0.24 on: its keys, template functions, time intervals and label names. With the address of a

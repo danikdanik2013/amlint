@@ -227,6 +227,10 @@ and [fail when an alert loses a receiver](https://danikdanik2013.github.io/amlin
 `--format github`, `--format sarif` (GitHub Code Scanning), `--format json`, or
 `amlint diff --format markdown` for a PR comment. `amlint replay` has that format too.
 
+**GitLab:** `amlint check --format gitlab` shows new and fixed findings in the merge request, and
+`amlint test --format junit` the routing tests.
+[The jobs to copy →](https://danikdanik2013.github.io/amlint/usage/#gitlab)
+
 **pre-commit:**
 
 ```yaml
