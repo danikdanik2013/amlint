@@ -461,6 +461,55 @@ def test_hover_inside_a_secret(lsp, tmp_path):
     assert client.hover(uri, lines.index("kind: Secret")) is None
 
 
+SLACK = """\
+templates: ['*.tmpl']
+route:
+  receiver: other
+  routes:
+    - matchers: [team="db"]
+      receiver: db
+receivers:
+  - name: other
+    slack_configs: [{channel: '#other', text: 'a{{ .Nope }}'}]
+  - name: db
+    slack_configs:
+      - channel: '#db'
+        title: '{{ template "t" . }}'
+        text: "*{{ .CommonAnnotations.summary }}* <https://wiki/x|run_book>"
+"""
+
+
+def test_hover_on_a_slack_message(lsp, tmp_path):
+    template = tmp_path / "a.tmpl"
+    template.write_text('{{ define "t" }}old{{ end }}')
+    client = lsp()
+    uri = _uri(tmp_path / "am.yml")
+    client.open(uri, SLACK)
+    text = client.hover(uri, 13)
+    assert text.startswith("**Slack message** to `#db` · amlint\n\nFor an alert with "
+                           "`alertname=ExampleAlert, team=db`.")
+    assert "[**old**](<http://localhost:9093/#/alerts?receiver=db>)" in text
+    assert "**\u2039summary\u203a** [run\\_book](<https://wiki/x>)" in text
+    assert client.hover(uri, 9) is None  # - name: db
+
+    # the template as in the editor, before it is saved
+    client.open(_uri(template), '{{ define "t" }}{{ .Labels.a }}new{{ end }}')
+    assert "**`title` fails:**" in client.hover(uri, 12)
+    client.change(_uri(template), '{{ define "t" }}{{ .CommonLabels.owner }}{{ end }}', 2)
+    assert "[**\u2039owner\u203a**]" in client.hover(uri, 12)
+    client.change(_uri(template), '{{ define "t" }}', 3)
+    assert "Alertmanager refuses to load this config" in client.hover(uri, 12)
+
+
+def test_hover_on_a_slack_message_that_fails(lsp, tmp_path):
+    client = lsp()
+    uri = _uri(tmp_path / "am.yml")
+    client.open(uri, SLACK)
+    text = client.hover(uri, 8)  # [{channel: '#other', ...}] on one line
+    assert "**`text` fails:** can't evaluate field Nope" in text
+    assert "to `#other`" not in text  # the channel is empty then
+
+
 def test_hover_when_routing_cannot_be_simulated(lsp, tmp_path):
     text = CONFIG.replace('[team="web"]', '[\'team=~"web(?=x)"\']')  # lookahead: not RE2
     client = lsp()

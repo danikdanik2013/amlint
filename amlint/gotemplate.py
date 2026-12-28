@@ -680,8 +680,9 @@ class _Parser:
             if _unquote_go(tok.val) is None:
                 raise TemplateError(f"invalid syntax: {tok.val}", tok.pos)
             return STRING, "string"
-        if tok.typ == NUMBER and not re.search("[0-9]", tok.val):
-            raise TemplateError(f"illegal number syntax: {_quote(tok.val)}", tok.pos)
+        problem = _number_problem(tok.val) if tok.typ == NUMBER else None
+        if problem:
+            raise TemplateError(f"{problem}: {_quote(tok.val)}", tok.pos)
         if tok.typ == DOT:
             return DOT, self.dot
         if tok.typ == FIELD:
@@ -695,6 +696,28 @@ class _Parser:
         name = tok.val.split(".")[0]
         if name not in self.vars:
             raise TemplateError(f"undefined variable \"{name}\"", tok.pos)
+
+
+def _number_problem(text: str) -> Optional[str]:
+    """Why Go can't read a number that the lexer lets through, or None (newNumber)."""
+    if not re.search("[0-9]", text):
+        return "illegal number syntax"
+    if text[-1] == "i":
+        return None
+    sign, body = text[0] == "-", text.lstrip("+-")
+    try:
+        whole = int(body.replace("_", ""), 8) if re.fullmatch("0(_?[0-7])+", body) else (
+            int(body, 0))
+        return None if whole <= (2 ** 63 if sign else 2 ** 64 - 1) else "integer overflow"
+    except ValueError:
+        pass
+    try:
+        real = float.fromhex(body) if body[:2] in ("0x", "0X") else float(body)
+    except (ValueError, OverflowError):
+        return "illegal number syntax"
+    if real in (float("inf"), float("-inf")):
+        return "illegal number syntax"
+    return None if re.search("[.eEpP]", body) else "integer overflow"  # such as 08
 
 
 _ESCAPES = {"a": "\a", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v",
@@ -719,14 +742,24 @@ def _unquote_go(literal: str) -> Optional[str]:
             digits = body[i + 2:i + 2 + size]
             if not re.fullmatch("[0-9a-fA-F]{%d}" % size, digits):
                 return None
-            out.append(chr(int(digits, 16)) if int(digits, 16) <= 0x10FFFF else "")
+            code = int(digits, 16)
+            out.append(_byte(code) if nxt == "x" else chr(code) if code <= 0x10FFFF else "")
             i += 2 + size
         elif re.fullmatch("[0-7]{3}", body[i + 1:i + 4]):
-            out.append(chr(int(body[i + 1:i + 4], 8)))
+            out.append(_byte(int(body[i + 1:i + 4], 8) & 0xFF))
             i += 4
         else:
             return None
-    return "".join(out)
+    text = "".join(out)
+    try:
+        return text.encode("utf-8", "surrogateescape").decode("utf-8", "surrogateescape")
+    except UnicodeEncodeError:  # \ud800: half a character, which Go refuses too
+        return None
+
+
+def _byte(value: int) -> str:
+    """One byte of a Go string, which needn't be UTF-8 on its own."""
+    return chr(value) if value < 0x80 else chr(0xDC00 + value)
 
 
 def parse(text: str, funcs: Set[str], dot: Optional[str] = None,

@@ -23,6 +23,11 @@ on:
       - amlint/keys.py
       - amlint/templates.py
       - amlint/target.py
+      - amlint/preview.py
+      - amlint/gorender.py
+      - amlint/govalues.py
+      - amlint/gotime.py
+      - amlint/gotemplate.py
       - tests/differential/**
       - scripts/fetch_alertmanager.py
       - scripts/differential.sh
@@ -44,6 +49,11 @@ on:
       - amlint/keys.py
       - amlint/templates.py
       - amlint/target.py
+      - amlint/preview.py
+      - amlint/gorender.py
+      - amlint/govalues.py
+      - amlint/gotime.py
+      - amlint/gotemplate.py
       - tests/differential/**
       - scripts/fetch_alertmanager.py
       - scripts/differential.sh

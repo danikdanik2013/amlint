@@ -27,6 +27,7 @@ amlint test alertmanager.yml tests.yml                # routing unit tests
 amlint diff old.yml new.yml                           # what a change does to routing and inhibition; --fail-on-lost exits 1 if an alert loses a receiver
 amlint diff http://alertmanager:9093 alertmanager.yml   # drift: what a running Alertmanager does vs. the file; the address works as a config in check, route, tree, test and replay too (--header / --http-config for a login)
 amlint why http://alertmanager:9093 alertname=DiskFull   # why does this firing alert page nobody: silence, inhibition, time interval; --receiver NAME explains why it isn't routed there; exit 1 if no such alert fires
+amlint preview alertmanager.yml alertname=DiskFull severity=critical --annotation 'summary=Disk is full'   # the Slack message this alert sends, rendered from the config's templates; sends nothing; exit 1 if a template fails; --alerts FILE for alerts as JSON, --format json for the payload
 amlint replay old.yml new.yml --prometheus http://prometheus:9090 --days 30   # which alerts that fired would lose a receiver (exit 1 if any) or come later, and how many notifications each receiver gets under both
 amlint replay old.yml new.yml --prometheus https://mimir/prometheus --header "X-Scope-OrgID: team-a"   # a tenant or a token; --http-config FILE for passwords and TLS
 amlint replay --prometheus http://prometheus:9090 --export alerts.json   # save the history (label values from production)

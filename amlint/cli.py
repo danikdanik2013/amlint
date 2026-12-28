@@ -930,6 +930,227 @@ def _cmd_why(args) -> int:
     return 0
 
 
+def _preview_templates(args, loaded):
+    """The templates to run: the files --templates names, or those of the config. PreviewError if
+    Alertmanager can't load them."""
+    from .preview import PreviewError, Templates
+    from .templates import Source, template_sources
+    if not args.templates:
+        sources = template_sources(loaded.cfg, _basedir(args.config), loaded.templates)
+        entries = loaded.cfg.get("templates")
+        return Templates(sources, entries if isinstance(entries, list) else ())
+    sources = []
+    for pattern in args.templates:
+        files = sorted(glob.glob(os.path.expanduser(pattern)))
+        if not files:
+            raise PreviewError(f"--templates {pattern} matches no file")
+        sources += [Source("", _display(path), _read(path), None, os.path.basename(path))
+                    for path in files]
+    return Templates(sources)
+
+
+def _preview_alerts(args, labels: dict) -> list:
+    """The alerts to preview: the ones in the --alerts file that have the labels, or one alert
+    with the labels. PreviewError if there are none."""
+    from .preview import Firing, PreviewError, _now, read_alerts
+    annotations = {}
+    for text in args.annotation or ():
+        name, equals, value = text.partition("=")
+        if not equals or not name.strip():
+            raise PreviewError(f"--annotation {text} isn't NAME=VALUE, such as "
+                               f"summary='Disk is 95% full'")
+        annotations[name.strip()] = value
+    ended = _now() if args.resolved else None
+    if not args.alerts:
+        if not labels:
+            raise PreviewError("give the labels of an alert, such as alertname=DiskFull "
+                               "severity=critical, or a file of alerts with --alerts")
+        return [Firing(labels, annotations, ends_at=ended)]
+    try:
+        alerts = read_alerts(_read(args.alerts))
+    except PreviewError as e:
+        raise PreviewError(f"{_display(args.alerts)}: {e}") from None
+    alerts = [a._replace(annotations={**a.annotations, **annotations}, ends_at=ended or a.ends_at)
+              for a in alerts if all(a.labels.get(k) == v for k, v in labels.items())]
+    if not alerts:
+        raise PreviewError(f"no alert in {_display(args.alerts)}"
+                           + (f" has {_format_labels(labels)}" if labels else ""))
+    return alerts
+
+
+def _cmd_preview(args) -> int:
+    from .preview import PreviewError, preview
+    if args.config == "-" == args.alerts:
+        err_console.print("[red]Cannot read both the config and the alerts from stdin[/red]")
+        return 2
+    labels = _label_arguments(args.labels)
+    if labels is None:
+        return 2
+    try:
+        alerts = _preview_alerts(args, labels)
+        loaded = _load_config(args.config, **_input_options(args, args.config))
+        if loaded.format == "grafana":
+            raise PreviewError("these are Grafana's contact points, and amlint previews the "
+                               "messages of an Alertmanager config")
+        router = _router(loaded.cfg)
+        if router is None:
+            return 2
+        names = [_scalar(r.get("name")) for r in _receivers(loaded.cfg)]
+        if args.receiver and args.receiver not in names:
+            close = difflib.get_close_matches(args.receiver, names, n=1)
+            raise PreviewError(f"no receiver '{args.receiver}' in {_display(args.config)}"
+                               + (f". Did you mean '{close[0]}'?" if close else ""))
+        shown = preview(loaded.cfg, router, alerts, _preview_templates(args, loaded),
+                        args.receiver, args.external_url)
+    except PreviewError as e:
+        err_console.print(f"[red]Cannot show a preview:[/red] {escape(str(e))}", soft_wrap=True)
+        return 2
+    if loaded.helm_tpl:
+        err_console.print("[yellow]note:[/yellow] the chart renders this config as a template "
+                          "first (tplConfig), which amlint doesn't", soft_wrap=True)
+    if args.format == "json":
+        print(json.dumps({
+            "messages": [_message_json(m, loaded) for m in shown.messages],
+            "others": [{"receiver": name, "integration": what} for name, what in shown.others],
+        }, ensure_ascii=False, indent=2))
+    else:
+        console.print()
+        for n, message in enumerate(shown.messages):
+            if n:
+                console.print(Rule(style="dim"))
+            _print_message(message, args.config, loaded)
+        _print_others(shown, alerts, args)
+    return 1 if any(m.failed for m in shown.messages) else 0
+
+
+def _message_json(m, loaded) -> dict:
+    line, col = loaded.locate(m.where)
+    return {
+        "receiver": m.receiver, "integration": f"slack_configs[{m.index}]",
+        "path": m.where, "line": line, "column": col, "routes": m.routes,
+        "group_labels": m.group_labels,
+        "alerts": [{"labels": a.labels, "annotations": a.annotations,
+                    "status": "resolved" if a.ends_at else "firing"} for a in m.alerts],
+        "sent": m.payload is not None, "payload": m.payload,
+        "failed": m.failed and {"field": m.failed[0], "error": m.failed[1]},
+        "cannot_run": m.cannot, "notes": m.notes,
+    }
+
+
+def _print_others(shown, alerts, args) -> None:
+    """The notifications that have no preview, and what to do when there is none at all."""
+    if not shown.messages and not shown.others:
+        to = f"receiver '{escape(args.receiver)}'" if args.receiver else "a receiver that " \
+            "notifies anyone"
+        one = len(alerts) == 1
+        console.print(f"  [bold yellow]Nothing to show:[/bold yellow] the alert{'' if one else 's'}"
+                      f" {'does' if one else 'do'}n't reach {to}. See [bold]amlint route[/bold].\n",
+                      soft_wrap=True)
+    elif shown.others:
+        also = "Also notified, without a preview" if shown.messages else \
+            "No Slack message, and amlint previews only those. Notified"
+        console.print(f"  [dim]{also}: " + ", ".join(
+            f"{escape(name)} ({escape(what)})" for name, what in shown.others) + "[/dim]\n",
+            soft_wrap=True)
+
+
+_SPAN_STYLES = {"bold": "bold", "italic": "italic", "strike": "strike", "code": "red",
+                "pre": "red", "mention": "bold blue"}
+
+
+def _slack_text(text: str, formatted: bool = True, style: str = "") -> Text:
+    """The text as Slack shows it; a link with another text is followed by its address."""
+    from .preview import spans
+    out = Text(style=style)
+    for span in spans(text, formatted):
+        out.append(_printable(span.text), " ".join(
+            [_SPAN_STYLES[s] for s in span.style] + ["blue underline"] * bool(span.url)))
+        if span.url and span.url != span.text:
+            out.append(f" ({_printable(span.url)})", "dim")
+    return out
+
+
+def _printable(text: str) -> str:
+    """The text without control characters and bytes that aren't UTF-8."""
+    return "".join(c if c in "\n\t" or c >= " " and not "\x7f" <= c <= "\x9f" and not (
+        "\ud800" <= c <= "\udfff") else "\ufffd" for c in text)
+
+
+def _print_message(m, path, loaded) -> None:
+    """One message, about the way Slack draws it."""
+    from .preview import bar_color, missing_annotations
+    line = loaded.locate(m.where)[0]
+    console.print(f"  [bold]{escape(m.receiver)}[/bold]  [dim]slack_configs\\[{m.index}] at "
+                  f"{escape(_display(path))}:{line}  ·  {escape(m.routes[-1])}[/dim]",
+                  soft_wrap=True)
+    if len(m.alerts) > 1:
+        console.print(f"  [dim]{len(m.alerts)} alerts, grouped by "
+                      f"{escape(_format_labels(m.group_labels))}[/dim]", soft_wrap=True)
+    console.print()
+    if m.payload is None:
+        console.print("  [yellow]Not sent:[/yellow] resolved alerts are only sent with "
+                      "[bold]send_resolved: true[/bold], which this receiver doesn't have.\n",
+                      soft_wrap=True)
+        return
+    body = m.payload["attachments"][0]
+    marked = body["mrkdwn_in"]
+
+    def show(text: Text, bar: str = "") -> None:
+        for row in text.wrap(console, max(console.width - 6, 20)):
+            row.rstrip()
+            console.print(Text("  ") + (Text("┃ ", bar) if bar else Text("")) + row,
+                          soft_wrap=True)
+
+    sender = Text(_printable(m.payload.get("username", "")), "bold")
+    if m.payload.get("channel"):
+        sender.append(f"  in {_printable(m.payload['channel'])}", "not bold dim")
+    show(sender)
+    for text, formatted in ((m.payload.get("text"), True), (body.get("pretext"),
+                                                            "pretext" in marked)):
+        if text:
+            show(_slack_text(text, formatted))
+    bar = bar_color(body.get("color", ""))
+    if body.get("title"):
+        show(_slack_text(body["title"], False, "bold"), bar)
+        if body.get("title_link"):
+            show(Text(_printable(body["title_link"]), "dim"), bar)
+    if body["text"]:
+        show(_slack_text(body["text"], "text" in marked), bar)
+    for item in body.get("fields", ()):
+        show(Text(_printable(item.get("title", "")), "bold"), bar)
+        show(_slack_text(item.get("value", ""), "fields" in marked), bar)
+    if body.get("actions"):
+        show(Text("  ").join(Text(f"[ {_printable(a.get('text', ''))} ]", "bold")
+                             for a in body["actions"]), bar)
+        for item in body["actions"]:
+            if item.get("url"):
+                show(Text(f"{_printable(item.get('text', ''))}: {_printable(item['url'])}", "dim"),
+                     bar)
+    for key in ("image_url", "thumb_url"):
+        if body.get(key):
+            show(Text(f"{key}: {_printable(body[key])}", "dim"), bar)
+    if body["footer"]:
+        show(_slack_text(body["footer"], False, "dim"), bar)
+    console.print()
+    if m.failed:
+        console.print(f"  [bold red]✖ {escape(m.failed[0])} fails:[/bold red] "
+                      f"{escape(m.failed[1])}", soft_wrap=True)
+        console.print("    Alertmanager still sends the message, with this field cut off there "
+                      "and the ones after it empty.", soft_wrap=True)
+    for name, why in m.cannot.items():
+        console.print(f"  [yellow]⚠ {escape(name)} isn't shown:[/yellow] amlint can't run "
+                      f"{escape(why)}", soft_wrap=True)
+    if any(why.startswith("template ") for why in m.cannot.values()):
+        console.print("    Give it the files with [bold]--templates[/bold]")
+    missing = sorted(missing_annotations(m))
+    for note in m.notes:
+        if missing and note.startswith("annotations "):
+            note += f". Set one with --annotation {missing[0]}='…'"
+        console.print(f"  [dim]ℹ {escape(note)}[/dim]", soft_wrap=True)
+    if m.failed or m.cannot or m.notes:
+        console.print()
+
+
 def _print_no_such_alert(alerts, wanted, url) -> None:
     from . import why
     console.print(f"  [bold yellow]No alert with these labels fires[/bold yellow] in "
@@ -2258,6 +2479,35 @@ def main(argv=None):
                     help="also show why the alert isn't routed to this receiver")
     pw.add_argument("--format", choices=["text", "json"], default="text")
 
+    pv = sub.add_parser("preview", parents=[inputs, aim, server],
+                        help="show the Slack message an alert sends",
+                        description="Routes an alert, runs the templates of the Slack receivers "
+                                    "it reaches and shows their messages. Nothing is sent. "
+                                    "Exits 1 if a template fails.")
+    pv.add_argument("config", help="path to alertmanager.yml, - for stdin, or the address of a "
+                                   "running Alertmanager")
+    pv.add_argument("labels", nargs="*", metavar="label=value",
+                    help="alert labels, e.g. alertname=DiskFull severity=critical; with --alerts, "
+                         "only the alerts that have them")
+    pv.add_argument("--annotation", action="append", metavar="NAME=VALUE",
+                    help="an annotation of the alert, e.g. summary='Disk is 95%% full'; can be "
+                         "repeated")
+    pv.add_argument("--alerts", metavar="FILE",
+                    help="read the alerts from this file, or - for stdin: JSON as Alertmanager's "
+                         "/api/v2/alerts and amtool alert query -o json give it, or the body of a "
+                         "webhook notification")
+    pv.add_argument("--resolved", action="store_true", help="show what is sent when they resolve")
+    pv.add_argument("--receiver", metavar="NAME", help="only the messages of this receiver")
+    pv.add_argument("--templates", action="append", metavar="GLOB",
+                    help="use these template files instead of the ones in the config, e.g. when "
+                         "it has the paths of another machine; can be repeated")
+    pv.add_argument("--external-url", dest="external_url", metavar="URL",
+                    default="http://localhost:9093",
+                    help="Alertmanager's --web.external-url, for the links (default: "
+                         "%(default)s)")
+    pv.add_argument("--format", choices=["text", "json"], default="text",
+                    help="json has the request Alertmanager posts to Slack")
+
     ptst = sub.add_parser("test", parents=[inputs, aim, server],
                           help="run routing unit tests against a config")
     ptst.add_argument("config", help="path to alertmanager.yml, or the address of a running "
@@ -2315,6 +2565,8 @@ def _run(args):
         return _cmd_tree(args)
     if args.cmd == "route":
         return _cmd_route(args)
+    if args.cmd == "preview":
+        return _cmd_preview(args)
     if args.cmd == "why":
         return _cmd_why(args)
     if args.cmd == "test":

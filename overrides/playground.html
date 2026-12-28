@@ -52,7 +52,7 @@
         </div>
 
         <div class="amp-panel" role="tabpanel" id="amp-panel-route" aria-labelledby="amp-tab-route" tabindex="0" hidden>
-          <p class="amp-muted">Which receivers get an alert with these labels, through which routes, and with which grouping and timings. Like <code>amlint route</code>.</p>
+          <p class="amp-muted">Which receivers get an alert with these labels, through which routes, and with which grouping and timings, and the message in Slack. Like <code>amlint route</code> and <code>amlint preview</code>.</p>
           <label class="amp-field" for="amp-labels">
             <span>Alert labels</span>
             <textarea id="amp-labels" rows="2" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="alertname=NodeDown severity=critical team=infra"></textarea>
@@ -61,7 +61,12 @@
             <span>Firing at the same time <small>(optional, one alert per line, to test inhibit rules)</small></span>
             <textarea id="amp-firing" rows="2" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="alertname=NodeDown severity=critical instance=a"></textarea>
           </label>
+          <label class="amp-field" for="amp-annotations">
+            <span>Annotations <small>(optional, one name=value per line, for the Slack message)</small></span>
+            <textarea id="amp-annotations" rows="2" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="summary=Disk is 95% full"></textarea>
+          </label>
           <div id="amp-route-result" aria-live="polite"></div>
+          <div id="amp-preview" aria-live="polite"></div>
         </div>
 
         <div class="amp-panel" role="tabpanel" id="amp-panel-diff" aria-labelledby="amp-tab-diff" tabindex="0" hidden>

@@ -1,7 +1,7 @@
 """Glue between the playground page and amlint, run by Pyodide in a Web Worker.
 
-check, route and diff call amlint's own CLI with --format json, so the page shows what
-`amlint check|route|diff` print. Only the route tree, which the CLI prints as text, is
+check, route, preview and diff call amlint's own CLI with --format json, so the page shows
+what `amlint check|route|preview|diff` print. Only the route tree, which the CLI prints as text, is
 built here, from the config as amlint.formats reads it (a plain alertmanager.yml, a
 Kubernetes Secret, Helm values, a Mimir config or AlertmanagerConfig resources). Every
 function takes strings and returns a JSON string.
@@ -20,6 +20,7 @@ from amlint import cli  # noqa: E402
 from amlint.explains import EXPLAINS  # noqa: E402
 from amlint.formats import FormatError, load_input  # noqa: E402
 from amlint.linter import route_cycle  # noqa: E402
+from amlint.preview import bar_color, spans  # noqa: E402
 from amlint.rules import RulesError, load_rules, rule_files  # noqa: E402
 
 _DIR = "/tmp/amlint-playground"  # Pyodide's in-memory file system, never uploaded
@@ -136,6 +137,44 @@ def route(config: str, labels: str, firing: str = "") -> str:
             argv += ["--firing", _commas(line.strip())]
     argv += ["--", "-"] + [f"{k}={v}" for k, v in parsed.items()]
     return json.dumps(_run(argv, stdin=config, names=_STDIN))
+
+
+def preview(config: str, labels: str, annotations: str = "") -> str:
+    """`amlint preview --format json`, with an annotation on each line of `annotations`. Each
+    message also gets `shown`: its texts as lists of {text, style, url} the way Slack formats
+    them, and the color of its bar."""
+    parsed = _parse_labels(labels)
+    if not parsed:
+        return json.dumps({"exit": 2, "data": None, "stderr": ""})
+    argv = ["preview", "--format", "json"]
+    for line in annotations.splitlines():
+        if line.strip():
+            argv += ["--annotation", line.strip()]
+    argv += ["--", "-"] + [f"{k}={v}" for k, v in parsed.items()]
+    result = _run(argv, stdin=config, names=_STDIN)
+    for message in (result["data"] or {}).get("messages", ()):
+        if message["payload"]:
+            message["shown"] = _shown(message["payload"])
+    return json.dumps(result)
+
+
+def _shown(payload: dict) -> dict:
+    body = payload["attachments"][0]
+    marked = body["mrkdwn_in"]
+
+    def text(value, formatted: bool) -> list:
+        return [span._asdict() for span in spans(value or "", formatted)]
+
+    return {
+        "bar": bar_color(body.get("color", "")),
+        "message": text(payload.get("text"), True),
+        "pretext": text(body.get("pretext"), "pretext" in marked),
+        "text": text(body["text"], "text" in marked),
+        "fields": [{"title": f.get("title", ""), "short": f["short"],
+                    "value": text(f.get("value"), "fields" in marked)}
+                   for f in body.get("fields", ())],
+        "footer": text(body["footer"], False),
+    }
 
 
 def diff(old: str, new: str) -> str:
