@@ -417,6 +417,75 @@ def test_an_alert_held_back_comes_later_or_is_lost():
     assert result.changes[1].sooner == later.later and result.changes[1].later == []
 
 
+def test_an_alert_that_comes_back_while_it_is_held_back_is_lost():
+    # The receiver hears of the first one, but not that it resolves, as that happens during the
+    # mute or the inhibition. So the last notification still says that the alert fires.
+    route = {"receiver": "slack", "group_by": ["alertname"]}
+    disk, node = ({"alertname": name, "instance": "a"} for name in ("DiskFull", "NodeDown"))
+    plain = side(receivers=RECEIVERS, route=route)
+    muted = side(receivers=RECEIVERS, time_intervals=NIGHT,
+                 route={**route, "mute_time_intervals": ["night"]})
+    ruled = side(receivers=RECEIVERS, route=route, inhibit_rules=[NODE_DOWN])
+    first = (disk, DAY - 10 * MINUTE, DAY + 10 * MINUTE)
+    second, third = ((disk, DAY + h * HOUR, DAY + (h + 1) * HOUR) for h in (2, 4))
+    for new, alerts, reason in (
+            (muted, [first, second, third], "muted"),
+            (ruled, [first, (node, DAY, DAY + 6 * HOUR), second, third], "inhibited")):
+        assert [o.receivers for o in outcomes(new, *alerts) if not o.receivers] == [[], []]
+        result = _replay(plain, new, *alerts)
+        (change,) = result.changes
+        assert (change.alertname, change.count, change.undelivered) == ("DiskFull", 2, True)
+        assert [(m.receiver, m.reason) for m in change.lost] == [("slack", reason)]
+        assert (counts(result), result.unchanged) == ({"losing": 2}, len(alerts) - 2)
+
+
+@pytest.mark.parametrize("repeat, kind, later", [
+    ("12h", "losing", None), ("7h", "later", 25 * MINUTE)])
+def test_an_alert_whose_last_end_nobody_heard_of_is_not_new(repeat, kind, later):
+    # It resolved during the night. When it comes back in the morning, Alertmanager compares it
+    # with the notification from before the night, and waits for repeat_interval.
+    route = {"receiver": "slack", "group_by": ["alertname"], "repeat_interval": repeat}
+    plain = side(receivers=RECEIVERS, route=route)
+    muted = side(receivers=RECEIVERS, time_intervals=NIGHT,
+                 route={**route, "mute_time_intervals": ["night"]})
+    result = _replay(plain, muted,
+                     ({"alertname": "A"}, DAY - 10 * MINUTE, DAY + 10 * MINUTE),
+                     ({"alertname": "A"}, DAY + 6 * HOUR + 30 * MINUTE, DAY + 8 * HOUR))
+    (change,) = result.changes
+    assert (change.kind, change.count, result.unchanged) == (kind, 1, 1)
+    if later is None:
+        assert [(m.receiver, m.reason) for m in change.lost] == [("slack", "not-new")]
+    else:
+        (shift,) = change.later
+        assert (shift.held.reason, shift.seconds) == ("not-new", later)
+
+
+def test_an_alert_back_before_the_next_flush_never_seemed_to_stop():
+    s = side(receivers=RECEIVERS, route={"receiver": "slack", "group_by": ["alertname"]})
+    # sent at 0:30, and the next flush is at 5:30: gone by then, or still there
+    for end in (4 * MINUTE, HOUR):
+        fate = outcomes(s, ({"alertname": "A"}, 0, 60), ({"alertname": "A"}, 180, end)
+                        )[1].got["slack"]
+        assert (fate.got, fate.held) == (180, None)
+
+
+def test_without_send_resolved_an_alert_back_in_a_busy_group_is_not_new():
+    alerts = [({"alertname": "Long"}, 0, 3 * HOUR), ({"alertname": "Flaky"}, 0, 10 * MINUTE),
+              ({"alertname": "Flaky"}, HOUR, 2 * HOUR)]
+
+    def by(*group_by, **webhook):
+        return side(route={"receiver": "r", "group_by": list(group_by)}, receivers=[
+            {"name": "r", "webhook_configs": [{"url": "http://r", **webhook}]}])
+    # Slack's default: it was never told that Flaky had resolved, as Long still fired
+    quiet = by(send_resolved=False)
+    (change,) = _replay(by("alertname", send_resolved=False), quiet, *alerts).changes
+    assert (change.alertname, change.count, change.lost[0].reason) == ("Flaky", 1, "not-new")
+    assert not _replay(by("alertname"), by(), *alerts).changes
+    # another new alert brings a notification with all that fires
+    got = outcomes(quiet, *alerts, ({"alertname": "New"}, HOUR + 20 * MINUTE, 2 * HOUR))
+    assert got[2].got["r"].got == HOUR + 20 * MINUTE + 30
+
+
 def test_a_wait_that_both_configs_have_is_no_change():
     def muted(**more):
         return side(receivers=RECEIVERS, time_intervals=NIGHT, route={
@@ -626,26 +695,31 @@ def test_the_order_of_the_alerts_makes_no_difference():
 
 def test_who_gets_an_alert_agrees_with_what_is_sent():
     remember = {"r": 8 * HOUR, "s": 100 * MINUTE, "t": 80 * MINUTE}
+    interval = {"r": 5 * MINUTE, "s": 5 * MINUTE, "t": 3 * MINUTE}
     seen = set()
     for cfg, fired in map(_busy_day, range(10)):
+        cfg["receivers"][1]["webhook_configs"][0]["send_resolved"] = False
+        ended = {}  # when each alert resolved the time before
         sent = defaultdict(list)  # by receiver, which has one route, and group
         fates = Side(cfg).notifier.play(fired, 2 * DAY, lambda n: sent[
             n.integration.receiver, n.group.get("alertname")].append(
                 (n.at, [Firing(labels, 0, 0).key for labels in n.firing])))
         for alert, fate in ((a, f) for a, routes in zip(fired, fates) for f in routes):
             group = alert.labels["alertname"] if fate.receiver != "s" else None
-            got = None
+            known, told = False, None
             for when, firing in sent[fate.receiver, group]:
                 if when < alert.start:  # does it still seem to fire, from the last time it did?
                     known = alert.key in firing and when + remember[fate.receiver] >= alert.start
-                    got = alert.start if known else None
-                elif when < alert.resolved and alert.key in firing and got is None:
-                    got = when
-            assert fate.got == got, (alert, fate)
-            seen.add((got is not None, fate.held.reason if fate.held else None))
+                elif when < alert.resolved and alert.key in firing and told is None:
+                    told = when
+            if fate.got != told:  # only if it came back before the next flush of its group
+                assert fate.got == alert.start and known, (alert, fate)
+                assert alert.start - ended[alert.key, fate.receiver] < interval[fate.receiver]
+            seen.add((fate.got is not None, fate.held.reason if fate.held else None))
+            ended[alert.key, fate.receiver] = alert.resolved
     # everything that can happen to an alert is in there
     assert seen == {(got, why) for got in (True, False)
-                    for why in (None, "inhibited", "muted", "inactive")}
+                    for why in (None, "inhibited", "muted", "inactive", "not-new")}
 
 
 def test_an_alert_too_new_for_its_notification_is_not_lost():

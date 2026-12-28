@@ -1217,6 +1217,7 @@ def _missed_text(missed, loaded, path) -> str:
         notifications.MUTED: f"muted by {names}",
         notifications.INACTIVE: f"outside {names}",
         notifications.RESOLVED: "resolved before its group was sent",
+        notifications.NOT_NEW: "not new, the last notification still said it fires",
         notifications.NO_INTEGRATION: "no integration",
     }.get(missed.reason, "")
 
