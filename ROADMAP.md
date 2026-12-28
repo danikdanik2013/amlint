@@ -4,7 +4,7 @@ Where amlint is going after 0.8.6, release by release. This is a plan, not a pro
 can move between releases or drop out. Want to work on one? Open an issue first, so two
 people don't build the same thing.
 
-Last updated: 2026-12-22.
+Last updated: 2026-12-28.
 
 ## 0.9: proof on your real alerts
 
@@ -22,6 +22,15 @@ will look like.
     - How many notifications each receiver gets, with `group_by`, `group_wait`,
       `group_interval` and `repeat_interval`.
     - An export to a file, for CI that can't reach Prometheus.
+    - A Prometheus that needs a login: a token, a password, a tenant header such as
+      `X-Scope-OrgID`, or a private CA.
+    - The result as a pull-request comment, from the GitHub Action too.
+- **A stricter `amlint diff`.** A flag that fails CI when an alert loses a receiver. And a new
+  inhibit rule that can mute alerts shows up among the routing changes.
+- **Routing at a given time.** "Who gets this alert at 3 am on a Sunday?" With
+  `amlint route --at` and `time:` in the tests file.
+- **Typos in the tests file are errors.** Today `amlint test` ignores a key it doesn't know, so
+  a test with `inhibitted: true` passes.
 - **Slack previews.** See the message a template produces, in VS Code and the playground,
   before it's sent. amlint checks templates today but doesn't run them, so this needs a Go
   template evaluator.
