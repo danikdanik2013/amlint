@@ -34,9 +34,9 @@ will look like.
 - **Slack previews.** See the message a template produces, in VS Code and the playground,
   before it's sent. amlint checks templates today but doesn't run them, so this needs a Go
   template evaluator.
-- **A running Alertmanager.** `amlint check --url http://alertmanager:9093` reads the loaded
-  config through its API, and `amlint diff` shows drift between the repository and what
-  actually runs.
+- **A running Alertmanager.** `amlint check http://alertmanager:9093` reads the loaded config
+  through its API, and `amlint diff http://alertmanager:9093 alertmanager.yml` shows drift between
+  the repository and what actually runs.
 - **`amlint why`: "why didn't I get paged?"** For an alert in a running Alertmanager, it
   shows the route it took and what held it back: an inhibition, a silence or a time interval.
 - **Policies in `.amlint.yml`, no code.** For example: every `severity=critical` alert

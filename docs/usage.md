@@ -12,6 +12,7 @@ amlint route alertmanager.yml team=infra severity=critical   # where does this a
 amlint test alertmanager.yml routing-tests.yml               # run your routing tests
 amlint diff main.yml alertmanager.yml                        # what does this change break or reroute?
 amlint replay main.yml alertmanager.yml --prometheus http://prometheus:9090   # and for the alerts that really fired?
+amlint diff http://alertmanager:9093 alertmanager.yml        # is this what Alertmanager runs?
 ```
 
 | Command | Use it to |
@@ -39,6 +40,7 @@ and integration settings.
 amlint check alertmanager.yml
 amlint check prod.yml staging.yml        # several files
 cat alertmanager.yml | amlint check -    # stdin
+amlint check http://alertmanager:9093    # what a running Alertmanager has loaded
 ```
 
 ```
@@ -919,6 +921,75 @@ flowchart LR
 The [GitHub Action](github-action.md#routing-diff-as-a-pr-comment) posts this report as a PR
 comment and keeps it up to date.
 
+## Compare with a running Alertmanager { #running }
+
+A config that is merged isn't always the one that runs. When a reload fails, Alertmanager keeps the
+old config, and somebody may have edited the file on the server. Give `diff` the address of
+Alertmanager in place of the old file:
+
+```bash
+amlint diff http://alertmanager:9093 alertmanager.yml
+```
+
+```
+  Compares what happens to alerts: routes, timings and inhibit rules. Not findings, and not the settings inside receivers and time intervals.
+
+──────────────── Routing ────────────────
+
+  severity=critical, team=db
+    receivers   db-pager → db-slack
+
+  severity=~"warning|critical"  inhibited in more cases
+    while       alertname="ClusterDown" fires with the same cluster
+    receivers   default, db-slack
+    rule        inhibit_rules[0]  alertmanager.yml:16:5
+
+  1 routing change  · 1 loses a receiver  · 1 inhibition change  · 4 label sets checked
+```
+
+On the left is what Alertmanager does now, on the right what it will do with your file. If they are
+the same, it says `No routing changes`.
+
+The address works in place of a config in `check`, `route`, `tree`, `test` and `replay` too:
+
+```bash
+amlint route http://alertmanager:9093 team=db severity=critical   # who gets this alert right now?
+amlint test http://alertmanager:9093 routing-tests.yml            # do the tests hold in production?
+amlint replay http://alertmanager:9093 alertmanager.yml --prometheus http://prometheus:9090
+```
+
+**Options** of `check`, `diff`, `route`, `tree` and `test`
+
+| Flag | What it does |
+|------|--------------|
+| `--header 'NAME: VALUE'` | Send this header to Alertmanager, for a login or a tenant such as `X-Scope-OrgID`. Repeat for more headers |
+| `--http-config FILE` | Log in to Alertmanager as this file says. It is [the same file](#replay-login) that `replay` takes |
+
+**Good to know**
+
+- The address can have a path, as in `https://mimir.example.com/alertmanager`. You can also paste one
+  from the browser, such as `http://alertmanager:9093/#/status`.
+- Alertmanager doesn't return your file. It writes out what it has loaded, with all defaults, without
+  comments and with `<secret>` for each secret. Its **Status** page shows the same text, and the line
+  numbers amlint prints are lines of that text.
+- So `check` can't see plain-text secrets, template files or `# amlint:` comments there. Check the file
+  for those.
+- `diff` doesn't compare what is inside a receiver, such as the Slack channel, or the hours of a time
+  interval. It doesn't between two files either.
+- Alertmanager leaves `group_by: []` out of what it returns. `diff` skips the ones in your file and says
+  so. `route`, `tree` and `replay` show such a route with the `group_by` of its parent.
+- The other end of the comparison can be any [format amlint reads](kubernetes.md), such as Helm values.
+- In `replay`, `--header` and `--http-config` are the login for Prometheus. Alertmanager gets it only if
+  it is on the same host, as with Mimir. Otherwise save its config to a file first.
+
+**In a nightly job**, a difference doesn't change the exit code by itself. `--fail-on-lost` makes it `1`
+when an alert would [lose a receiver](#fail-on-lost). To fail on any difference, ask `jq`:
+
+```bash
+amlint diff http://alertmanager:9093 alertmanager.yml --format json \
+  | jq -e '.routing.changes + .routing.inhibition == []'
+```
+
 ## Replay the alerts that really fired { #replay }
 
 `diff` shows which alerts *could* go somewhere else. `replay` shows which ones *would have*:
@@ -1254,7 +1325,8 @@ use `--exit-zero` instead.
 | `fix` | Done, or with `--diff`, nothing to change | With `--diff`: something to change | Input can't be read |
 
 "Input can't be read" means: file not found or not readable, a directory instead of a file, YAML
-that doesn't parse, a file that isn't an Alertmanager config in the format given or detected, or,
+that doesn't parse, a file that isn't an Alertmanager config in the format given or detected, a
+[running Alertmanager](#running) that doesn't answer or needs a login, or,
 for `check --rules`, a glob that matches no files or a rule file that can't be read. `--exit-zero`
 turns `1` into `0`, but not `2`. To check a whole directory, use a glob:
 `amlint check k8s/*.yml`.

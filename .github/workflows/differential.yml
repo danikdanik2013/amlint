@@ -17,6 +17,7 @@ on:
       - amlint/timeintervals.py
       - amlint/notifications.py
       - amlint/replay.py
+      - amlint/live.py
       - tests/differential/**
       - scripts/fetch_alertmanager.py
       - scripts/differential.sh
@@ -32,6 +33,7 @@ on:
       - amlint/timeintervals.py
       - amlint/notifications.py
       - amlint/replay.py
+      - amlint/live.py
       - tests/differential/**
       - scripts/fetch_alertmanager.py
       - scripts/differential.sh

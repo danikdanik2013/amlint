@@ -197,9 +197,16 @@ class Alertmanager:
         """Alerts as Prometheus sends them, with startsAt and endsAt."""
         self._request("POST", "/api/v2/alerts", list(alerts))
 
+    def reload(self) -> None:
+        """Load the config file again. HTTPError if Alertmanager rejects it."""
+        self._request("POST", "/-/reload")
+
+    def running_config(self) -> str:
+        """The config as Alertmanager writes it out, with every default filled in."""
+        return self._request("GET", "/api/v2/status")["config"]["original"]
+
     def loaded_config(self) -> dict:
-        """The config with every default filled in."""
-        return yaml.safe_load(self._request("GET", "/api/v2/status")["config"]["original"])
+        return yaml.safe_load(self.running_config())
 
     def alerts(self) -> List[dict]:
         return self._request("GET", "/api/v2/alerts")

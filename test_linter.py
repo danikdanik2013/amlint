@@ -6399,3 +6399,289 @@ def test_plaintext_secret_webhook_fields(section, field, value, secret):
     the bot token from Telegram's docs are examples."""
     cfg = _receiver(**{section: [{field: value, "channel": "#x", "chat_id": 1}]})
     assert bool(_secrets(cfg)) is secret
+
+
+# ── the config of a running Alertmanager, by its address ─────────────
+
+_RUNNING = """\
+global:
+  resolve_timeout: 5m
+  slack_api_url: <secret>
+route:
+  receiver: default
+  continue: false
+  routes:
+  - receiver: db-pager
+    match:
+      team: db
+    match_re:
+      env: null
+    continue: false
+    repeat_interval: 1h30m
+receivers:
+- name: default
+  slack_configs:
+  - send_resolved: false
+    api_url: <secret>
+    channel: '#ops'
+- name: db-pager
+  webhook_configs:
+  - url: <secret>
+templates:
+- /etc/alertmanager/templates/*.tmpl
+"""
+_DEPLOYED = """\
+global: {slack_api_url: "https://hooks.slack.com/services/T0/B0/aB3dE5fG7h"}  # kept in Git
+route:
+  receiver: default
+  routes:
+    - {receiver: db-pager, match: {team: db}, match_re: {env: ""}, repeat_interval: 90m}
+receivers:
+  - name: default
+    slack_configs: [{channel: "#ops"}]
+  - name: db-pager
+    webhook_configs: [{url: "https://example.org/hook"}]
+templates: [templates/*.tmpl]
+"""
+
+
+class _FakeAlertmanager:
+    """GET /api/v2/status, below `prefix`, for requests that have the headers in `needs`."""
+
+    def __init__(self):
+        import http.server
+        import threading
+        self.config, self.prefix, self.needs, self.requests = _RUNNING, "", {}, []
+        self.answer = None  # (status, body) instead of the config
+        fake = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                fake.requests.append((self.path, dict(self.headers)))
+                status, body = 200, json.dumps({"cluster": {}, "config": {
+                    "original": fake.config}, "versionInfo": {}})
+                if any(self.headers.get(k) != v for k, v in fake.needs.items()):
+                    status, body = 401, "who are you?"
+                elif self.path != fake.prefix + "/api/v2/status":
+                    status, body = 404, "404 page not found"
+                elif fake.answer:
+                    status, body = fake.answer
+                self.send_response(status)
+                self.end_headers()
+                self.wfile.write(body.encode())
+
+            def log_message(self, *args):
+                pass
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+        threading.Thread(target=self.server.serve_forever, args=(0.01,), daemon=True).start()
+
+
+@pytest.fixture
+def running(monkeypatch, tmp_path):
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "alertmanager.yml").write_text(_DEPLOYED)
+    fake = _FakeAlertmanager()
+    yield fake
+    fake.server.shutdown()
+    fake.server.server_close()
+
+
+def _main(capsys, *argv):
+    try:
+        code = main(list(argv))
+    except SystemExit as e:
+        code = e.code
+    out, err = capsys.readouterr()
+    return code, out, err
+
+
+def test_check_a_running_alertmanager(running, capsys):
+    # masked secrets, template files on another machine and `null` for an empty regex are fine
+    code, out, err = _main(capsys, "check", running.url, "--format", "json")
+    assert (code, err, [f["code"] for f in json.loads(out)]) == (0, "", ["deprecated-match"])
+    running.config = _RUNNING.replace("receiver: db-pager", "receiver: ghost")
+    code, out, _ = _main(capsys, "check", running.url + "/", "--only", "undefined-receiver")
+    assert code == 1
+    assert f"[undefined-receiver]  ·  {running.url}, line 8  ·  route.routes[0]" in out
+    assert [path for path, _ in running.requests] == ["/api/v2/status"] * 2
+
+
+def test_check_a_running_alertmanager_in_other_formats(running, capsys):
+    running.config = _RUNNING.replace("receiver: db-pager", "receiver: ghost")
+    options = ("--only", "undefined-receiver", "--format")
+    _, out, _ = _main(capsys, "check", running.url, *options, "json")
+    [f] = json.loads(out)
+    assert (f["file"], f["line"], f["column"]) == (running.url, 8, 5)
+    _, out, _ = _main(capsys, "check", running.url, *options, "github")
+    assert out.startswith("::error title=amlint undefined-receiver::")
+    _, out, _ = _main(capsys, "check", running.url, *options, "sarif")
+    [result] = json.loads(out)["runs"][0]["results"]
+    assert result["locations"][0]["physicalLocation"]["artifactLocation"] == {"uri": running.url}
+
+
+@pytest.mark.parametrize("path, prefix", [
+    ("/", ""), ("/#/status", ""), ("/#/alerts?silenced=false", ""), ("/api/v2/status", ""),
+    ("/alertmanager", "/alertmanager"), ("/alertmanager/#/status", "/alertmanager"),
+])
+def test_address_of_a_running_alertmanager(running, capsys, path, prefix):
+    running.prefix = prefix
+    assert _main(capsys, "check", running.url + path)[0] == 0
+    assert running.requests[0][0] == prefix + "/api/v2/status"
+
+
+def test_other_commands_on_a_running_alertmanager(running, capsys, tmp_path):
+    code, out, _ = _main(capsys, "route", running.url, "team=db", "--format", "json")
+    assert code == 0 and json.loads(out)["receivers"] == ["db-pager"]
+    assert _main(capsys, "route", running.url, "team=db", "env=x", "--at", "now")[0] == 0
+    code, out, _ = _main(capsys, "tree", running.url)
+    assert code == 0 and "db-pager" in out
+    (tmp_path / "tests.yml").write_text("- {labels: {team: web}, expect: [default]}\n")
+    code, out, _ = _main(capsys, "test", running.url, "tests.yml", "--coverage")
+    assert code == 0 and f"route.routes[0]   {running.url}, line 8   " in out
+    code, _, err = _main(capsys, "fix", running.url)
+    assert code == 2 and err == ("Cannot fix a running config: fix the file it is deployed from, "
+                                 "and reload Alertmanager\n")
+
+
+def test_diff_with_a_running_alertmanager(running, capsys, tmp_path):
+    """The file it runs isn't a change, whatever Alertmanager makes of its text."""
+    for pair in ((running.url, "alertmanager.yml"), ("alertmanager.yml", running.url)):
+        code, out, err = _main(capsys, "diff", *pair)
+        assert (code, err) == (0, "")
+        assert "No routing changes" in out and "findings" in out and "FIXED" not in out
+        code, out, _ = _main(capsys, "diff", *pair, "--format", "json")
+        doc = json.loads(out)
+        assert (code, doc["added"], doc["fixed"], doc["unchanged"]) == (0, [], [], 0)
+        assert doc["findings_skipped"].startswith("a running Alertmanager returns its config")
+        assert doc["routing"]["changes"] == [] == doc["routing"]["inhibition"]
+        code, out, _ = _main(capsys, "diff", *pair, "--format", "markdown")
+        assert code == 0 and out == ("### amlint diff\n\nNo routing changes · findings not "
+                                     "compared · 2 label sets checked\n")
+    (tmp_path / "alertmanager.yml").write_text(
+        _DEPLOYED.replace("receiver: db-pager, match", "receiver: default, match")
+        + "inhibit_rules: [{source_matchers: [a=b], target_matchers: [c=d], equal: [e]}]\n")
+    code, out, _ = _main(capsys, "diff", running.url, "alertmanager.yml", "--fail-on-lost")
+    assert code == 1
+    assert "receivers   db-pager → default" in out
+    assert "inhibited in more cases" in out and "alertmanager.yml:12:" in out
+    code, out, _ = _main(capsys, "diff", "alertmanager.yml", running.url)
+    assert code == 0 and "inhibited in fewer cases" in out
+    running.config, new = (tmp_path / "alertmanager.yml").read_text(), running.url
+    (tmp_path / "alertmanager.yml").write_text(_DEPLOYED)
+    _, out, _ = _main(capsys, "diff", "alertmanager.yml", new)
+    assert f"rule        inhibit_rules[0]  {running.url}, line 12\n" in out
+    code, _, err = _main(capsys, "diff", running.url, "alertmanager.yml", "--no-routing")
+    assert code == 2 and "--no-routing leaves nothing to compare" in err
+
+
+def test_diff_with_a_running_alertmanager_skips_group_by_resets(running, capsys, tmp_path):
+    """Alertmanager groups by nothing on a route with `group_by: []`, but doesn't return that."""
+    config = """\
+route:
+  receiver: a
+  group_by: [job]
+  routes:
+    - receiver: a
+      matchers: [x="1"]
+      group_by: []
+    - receiver: a
+      matchers: [x="2"]
+      group_by: [job]
+receivers: [{name: a, webhook_configs: [{url: "http://a"}]}]
+"""
+    running.config = config.replace("      group_by: []\n", "")
+    (tmp_path / "alertmanager.yml").write_text(config)
+    for pair in ((running.url, "alertmanager.yml"), ("alertmanager.yml", running.url)):
+        code, out, err = _main(capsys, "diff", *pair)
+        assert code == 0 and "No routing changes" in out
+        assert err == ("note: alertmanager.yml:7: group_by: [] isn't compared, because "
+                       "Alertmanager leaves it out of the config it returns\n")
+    # two files do say it
+    (tmp_path / "old.yml").write_text(running.config)
+    code, out, err = _main(capsys, "diff", "old.yml", "alertmanager.yml")
+    assert "job → (none)" in out and err == ""
+
+
+def test_diff_compares_durations_by_length(tmp_path, capsys):
+    old, new = tmp_path / "old.yml", tmp_path / "new.yml"
+    old.write_text("route: {receiver: a, group_wait: 90s, repeat_interval: 1d}\n"
+                   "receivers: [{name: a}]\n")
+    new.write_text("route: {receiver: a, group_wait: 1m30s, repeat_interval: 25h}\n"
+                   "receivers: [{name: a}]\n")
+    _, out, _ = _main(capsys, "diff", str(old), str(new), "--format", "json")
+    [change] = json.loads(out)["routing"]["changes"]
+    assert [(d["setting"], d["old"], d["new"]) for d in change["differences"]] == [
+        ("repeat_interval", "1d", "25h")]
+
+
+def test_login_for_a_running_alertmanager(running, capsys, tmp_path, monkeypatch):
+    running.needs = {"X-Scope-OrgID": "team-a"}
+    code, _, err = _main(capsys, "check", running.url)
+    assert code == 2 and err == (
+        f"Cannot read the running config: {running.url} answered HTTP 401 Unauthorized. It needs a "
+        f"login or a tenant: see --header and --http-config\n")
+    header = ("--header", "X-Scope-OrgID: team-a")
+    assert _main(capsys, "check", running.url, *header)[0] == 0
+    assert _main(capsys, "diff", running.url, "alertmanager.yml", *header)[0] == 0
+    assert _main(capsys, "route", running.url, "a=b", *header)[0] == 0
+    assert _main(capsys, "tree", running.url, *header)[0] == 0
+    code, _, err = _main(capsys, "check", running.url, "--header", "X-Scope-OrgID: team-b")
+    assert code == 2 and "It refused the login or the tenant" in err
+    running.needs = {"Authorization": "Bearer t0k"}
+    (tmp_path / "http.yml").write_text("authorization: {credentials: t0k}\n")
+    assert _main(capsys, "check", running.url, "--http-config", "http.yml")[0] == 0
+    code, _, err = _main(capsys, "check", running.url, "--http-config", "missing.yml")
+    assert code == 2 and "Cannot use the login (missing.yml)" in err
+    # a file needs no login
+    for option in (header, ("--http-config", "http.yml")):
+        code, _, err = _main(capsys, "check", "alertmanager.yml", *option)
+        assert code == 2 and err == ("Cannot use --header or --http-config: they are the login for "
+                                     "a running Alertmanager, and no config here is an address\n")
+
+
+@pytest.mark.parametrize("answer, message", [
+    ((200, "<html>"), "{url} didn't answer with JSON. Is this the address of Alertmanager itself, "
+                      "and not of a login page or another service?"),
+    ((200, "[]"), "{url} didn't answer like Alertmanager's API"),
+    ((200, '{"config": {}}'), "{url} didn't answer like Alertmanager's API"),
+    ((404, "?"), "{url} has no Alertmanager API (HTTP 404). If Alertmanager is below a path there, "
+                 "add it, as in {url}/alertmanager"),
+    ((500, "?"), "{url} answered HTTP 500 Internal Server Error"),
+])
+def test_running_alertmanager_that_does_not_answer(running, capsys, answer, message):
+    running.answer = answer
+    code, out, err = _main(capsys, "check", running.url)
+    assert (code, out) == (2, "")
+    assert err == f"Cannot read the running config: {message.format(url=running.url)}\n"
+
+
+@pytest.mark.parametrize("url, message", [
+    ("http://me:hunter2@am:9093", "the Alertmanager address has a user name or password in it. Put "
+                                  "them into a file for --http-config instead"),
+    ("http://", "'http://' is not an Alertmanager address, such as http://alertmanager:9093"),
+    ("http://am:x/", "'http://am:x/' is not an Alertmanager address, such as "
+                     "http://alertmanager:9093"),
+    ("http://am:9093/?a=b", "is not an Alertmanager address"),
+])
+@pytest.mark.parametrize("command", [["check"], ["diff", "alertmanager.yml"], ["fix"]])
+def test_bad_address_of_a_running_alertmanager(running, capsys, command, url, message):
+    code, out, err = _main(capsys, *command, url)
+    assert (code, out) == (2, "") and "hunter2" not in err
+    assert command == ["fix"] or message in err
+
+
+def test_running_alertmanager_at_a_wrong_path(running, capsys):
+    code, _, err = _main(capsys, "check", running.url + "/prometheus/")
+    assert code == 2 and err == (
+        f"Cannot read the running config: {running.url}/prometheus has no Alertmanager API "
+        f"(HTTP 404). Check the path in the address\n")
+
+
+def test_running_alertmanager_that_is_down(running, capsys):
+    running.server.shutdown()
+    running.server.server_close()
+    code, _, err = _main(capsys, "check", running.url)
+    assert code == 2 and err == (f"Cannot read the running config: can't reach Alertmanager at "
+                                 f"{running.url}: Connection refused\n")

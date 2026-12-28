@@ -11,9 +11,9 @@ that the simulation matches the real Alertmanager, and lists the few places wher
     differ from each other, amlint follows the newest.
 
     Each pull request that changes the simulation is checked on 300 routing configs (with
-    several alerts each), 300 configs for config errors, 40 inhibition scenarios and about 100
-    timelines of alerts that fire and resolve, against each of the three versions. A weekly
-    run tries 1,500 + 1,500 + 150 + 200 new ones.
+    several alerts each), 300 configs for config errors, 300 for a running Alertmanager to load
+    and return (it accepts most of them), 40 inhibition scenarios and about 100 timelines of
+    alerts that fire and resolve, against each of the three versions. A weekly run tries 1,500 + 1,500 + 1,500 + 150 + 200 new ones.
 
 What this means for you:
 
@@ -39,6 +39,7 @@ What this means for you:
 | **Config errors** | an error-level finding whose code `amlint list` marks ✓ (also caught by amtool) | `amtool check-config` rejects the config |
 | **Inhibition** | whether amlint's inhibitor mutes each alert | `status.inhibitedBy` from `GET /api/v2/alerts` on a running `alertmanager`, after `POST /api/v2/alerts` |
 | **Notifications** | every notification amlint simulates: when it is sent, to which integration, for which group, and the firing and resolved alerts in it | the notifications a webhook receiver gets from a running `alertmanager` while alerts fire and resolve |
+| **A [running config](usage.md#running)** | `amlint diff` shows no change between a file and the Alertmanager that loaded it, and `amlint check` finds nothing there that it doesn't find in the file | the config from `GET /api/v2/status`, after each generated file is loaded |
 | **`send_resolved` defaults** | whether each kind of integration sends resolved alerts | the loaded config from `GET /api/v2/status` |
 
 The inhibition test also compares each alert's receivers from the API, which is a second,

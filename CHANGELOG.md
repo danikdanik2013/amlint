@@ -42,6 +42,12 @@
   [checks the same](https://danikdanik2013.github.io/amlint/usage/#time-in-tests), so you can test
   that only the pager is notified at night.
 
+- `amlint diff http://alertmanager:9093 alertmanager.yml` compares your file with
+  [what Alertmanager really runs](https://danikdanik2013.github.io/amlint/usage/#running): who gets
+  each alert, the timings and the inhibit rules. It shows a reload that failed, or a file that
+  somebody edited on the server. The address also works in place of a config in `check`, `route`,
+  `tree`, `test` and `replay`, with `--header` and `--http-config` for a login or a tenant.
+
 ### Changed
 - `amlint test` fails a case that has a key it doesn't know, with the line and the key you
   probably meant. Until now it ignored the key, so a case with `inhibitted: true` passed without
@@ -49,6 +55,8 @@
   or turn a remark such as `description:` into a YAML comment.
 
 ### Fixed
+- `amlint diff` reported a routing change when only the spelling of a duration was new, such as
+  `90m` and `1h30m`.
 - A directory, a file you may not read or one that isn't UTF-8 text ended every command with a
   Python traceback and exit code `1`, the code for findings. Now amlint says what is wrong and
   exits `2`. For a directory it names a file in it: `amlint check k8s` suggests

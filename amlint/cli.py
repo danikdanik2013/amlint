@@ -52,7 +52,7 @@ from .linter import (
     _walk_routes,
     lint,
 )
-from .markdown import diff_report, some
+from .markdown import diff_report, is_url, position, some
 from .routing import GROUP_BY_ALL, Inhibitor, Router, RoutingError, diff_routing, route_coverage
 from .rules import CONFIG_SOURCE, RulesError, load_rules, project_rule_patterns, rule_files
 
@@ -106,7 +106,7 @@ def _project_settings(args):
 
 
 def _basedir(path):
-    return os.path.dirname(os.path.abspath(path)) if path != "-" else None
+    return None if path == "-" or is_url(path) else os.path.dirname(os.path.abspath(path))
 
 
 def _read(path, newline=None) -> str:
@@ -160,6 +160,8 @@ def load(path, content=None):
 
 
 def _display(path) -> str:
+    if is_url(path):
+        return path.partition("#")[0].rstrip("/")
     return "<stdin>" if path == "-" else path
 
 
@@ -169,7 +171,7 @@ def _load_input(path, content, input_format=None, matcher_strategy=None):
     be read. Notes about how it was read go to stderr."""
     try:
         loaded = load_input(content, input_format, matcher_strategy,
-                            path=None if path == "-" else path)
+                            path=None if path == "-" or is_url(path) else path)
     except FormatError as e:
         err_console.print(f"[red]{e.title}[/red] ({escape(path)}): {escape(str(e))}",
                           soft_wrap=True)
@@ -181,16 +183,44 @@ def _load_input(path, content, input_format=None, matcher_strategy=None):
     return loaded
 
 
-def _input_options(args) -> dict:
-    return {"input_format": getattr(args, "input_format", None),
-            "matcher_strategy": getattr(args, "matcher_strategy", None)}
+def _load_config(path, input_format=None, matcher_strategy=None, login=None):
+    """The config at `path`: a file, "-" for stdin, or the address of a running Alertmanager,
+    which gets the `login`. Exits 2 if it can't be read."""
+    if not is_url(path):
+        return _load_input(path, _read(path), input_format, matcher_strategy)
+    from . import live
+    from .httpconfig import RequestError
+    try:
+        content = live.fetch(path, login)
+    except RequestError as e:
+        err_console.print(f"[red]Cannot read the running config:[/red] {escape(str(e))}",
+                          soft_wrap=True)
+        sys.exit(2)
+    loaded = _load_input(path, content, "alertmanager")
+    live.restore_empty_regexes(loaded.cfg)
+    return loaded
 
 
-def _lint_file(path, input_format=None, matcher_strategy=None, **kwargs):
+def _input_options(args, *paths) -> dict:
+    """How to read the configs at `paths`, as options of _load_config. Exits 2 if a login is
+    given that can't be used."""
+    options = {"input_format": args.input_format, "matcher_strategy": args.matcher_strategy}
+    if any(map(is_url, paths)):
+        options["login"] = _login(args)
+        if options["login"] is None:
+            sys.exit(2)
+    elif args.header or args.http_config:
+        err_console.print("[red]Cannot use --header or --http-config:[/red] they are the login for "
+                          "a running Alertmanager, and no config here is an address",
+                          soft_wrap=True)
+        sys.exit(2)
+    return options
+
+
+def _lint_file(path, input_format=None, matcher_strategy=None, login=None, **kwargs):
     """Load and lint one file. Findings get their line/col, and the ones disabled by
     `# amlint:` comments in the file are dropped. Returns (loaded, findings)."""
-    content = _read(path)
-    loaded = _load_input(path, content, input_format, matcher_strategy)
+    loaded = _load_config(path, input_format, matcher_strategy, login)
     # template files that ship inside the input replace the files next to it on disk
     basedir = _basedir(path) if loaded.templates is None else None
     findings = apply_locations(
@@ -206,7 +236,7 @@ def _lint_file(path, input_format=None, matcher_strategy=None, **kwargs):
 
 
 def _location(path, f) -> str:
-    return f"{_display(path)}:{f.line}:{f.col}"
+    return position(_display(path), f.line, f.col)
 
 
 def _print_findings(findings, path, label=None):
@@ -270,7 +300,9 @@ def _to_sarif(all_findings, version: str) -> dict:
 
     results = []
     for path, findings in all_findings:
-        uri = path if path != "-" else "<stdin>"
+        artifact = {"uri": _display(path)}
+        if not is_url(path):
+            artifact["uriBaseId"] = "%SRCROOT%"
         for f in findings:
             result: dict = {
                 "ruleId": f.code,
@@ -278,7 +310,7 @@ def _to_sarif(all_findings, version: str) -> dict:
                 "message": {"text": f.msg},
                 "locations": [{
                     "physicalLocation": {
-                        "artifactLocation": {"uri": uri, "uriBaseId": "%SRCROOT%"},
+                        "artifactLocation": artifact,
                         "region": {"startLine": f.line, "startColumn": f.col},
                     },
                 }],
@@ -338,7 +370,7 @@ def _print_github(all_findings) -> None:
     for path, findings in all_findings:
         for f in findings:
             props = []
-            if path != "-":
+            if path != "-" and not is_url(path):
                 props += [f"file={_github_escape(_github_path(path), prop=True)}",
                           f"line={f.line}", f"col={f.col}"]
             props.append(f"title={_github_escape(f'amlint {f.code}', prop=True)}")
@@ -386,9 +418,10 @@ def _cmd_check(args):
 
     multi = len(args.files) > 1
     all_findings = []
+    options = _input_options(args, *args.files)
     for path in args.files:
         loaded, findings = _lint_file(path, ignore=ignore, severity=severity, only=only or None,
-                                      rules=rules, **_input_options(args))
+                                      rules=rules, **options)
         if args.rules:
             _warn_if_rule_file(path, loaded.cfg)
         all_findings.append((path, findings))
@@ -432,7 +465,7 @@ def _cmd_tree(args) -> int:
     _, ignore, _, severity = _project_settings(args)
 
     loaded, findings = _lint_file(args.file, ignore=ignore, severity=severity,
-                                  **_input_options(args))
+                                  **_input_options(args, args.file))
     route = loaded.cfg.get("route")
     if not isinstance(route, dict):
         err_console.print("[red]No root 'route' defined.[/red]")
@@ -619,7 +652,7 @@ def _cmd_route(args) -> int:
                               soft_wrap=True)
             return 2
 
-    loaded = _load_input(args.config, _read(args.config), **_input_options(args))
+    loaded = _load_config(args.config, **_input_options(args, args.config))
     cfg = loaded.cfg
     router = _router(cfg)
     if router is None:
@@ -706,7 +739,7 @@ def _cmd_route(args) -> int:
         line, col = smap.locate(inhibition.rule)
         console.print(
             f"  [bold yellow]Inhibited[/bold yellow] by {escape(inhibition.rule)}"
-            f"  ·  {escape(_display(args.config))}:{line}:{col}", soft_wrap=True,
+            f"  ·  {escape(position(_display(args.config), line, col))}", soft_wrap=True,
         )
         console.print(f"     while firing: {escape(_format_labels(inhibition.source))}")
         if receivers:
@@ -906,8 +939,9 @@ def _print_test_result(r: dict, config: str) -> None:
         if by:
             console.print(
                 f"       [dim]by[/dim] {escape(by['rule'])}  [dim]·[/dim]  "
-                f"{escape(_display(config))}:{by['line']}:{by['column']}  [dim]·  while firing:"
-                f"[/dim] {escape(_format_labels(by['source']))}", soft_wrap=True,
+                f"{escape(position(_display(config), by['line'], by['column']))}  "
+                f"[dim]·  while firing:[/dim] {escape(_format_labels(by['source']))}",
+                soft_wrap=True,
             )
         console.print(f"     [dim]routes:[/dim]    {escape(', '.join(r['routes']))}")
     console.print()
@@ -945,7 +979,7 @@ def _print_coverage(cov, cfg: dict, smap, config: str, fail_under) -> None:
     if cov.uncovered:
         nodes = {path: node for node, path in _walk_routes(cfg["route"])}
         console.print("  [dim]Not matched by any test case:[/dim]")
-        rows = [(path, "{}:{}:{}".format(_display(config), *smap.locate(path)))
+        rows = [(path, position(_display(config), *smap.locate(path)))
                 for path in cov.uncovered]
         path_w = max(len(path) for path, _ in rows)
         loc_w = max(len(loc) for _, loc in rows)
@@ -960,7 +994,7 @@ def _print_coverage(cov, cfg: dict, smap, config: str, fail_under) -> None:
 
 
 def _cmd_test(args) -> int:
-    loaded = _load_input(args.config, _read(args.config), **_input_options(args))
+    loaded = _load_config(args.config, **_input_options(args, args.config))
     cfg = loaded.cfg
     router = _router(cfg)
     if router is None:
@@ -1056,6 +1090,10 @@ inhibit_rules: []
 def _cmd_fix(args) -> int:
     """Rewrite what amlint can fix in each file: in place, or as a diff with --diff."""
     from .fixes import FIXABLE, fix_text
+    if any(map(is_url, args.files)):
+        err_console.print("[red]Cannot fix a running config:[/red] fix the file it is deployed "
+                          "from, and reload Alertmanager", soft_wrap=True)
+        return 2
     _, ignore, _, _ = _project_settings(args)
     # reports go to stderr when stdout carries the config or the diff
     out = err_console if args.diff or "-" in args.files else console
@@ -1064,7 +1102,7 @@ def _cmd_fix(args) -> int:
         text = _read(path, newline="")
         crlf = "\r\n" in text
         text = text.replace("\r\n", "\n")
-        loaded = _load_input(path, text, **_input_options(args))
+        loaded = _load_input(path, text, args.input_format, args.matcher_strategy)
         findings = apply_locations(lint(loaded.cfg, ignore=ignore, only=set(FIXABLE)), loaded)
         new, fixed, left = fix_text(text, loaded, findings)
         for f in fixed:
@@ -1178,7 +1216,7 @@ def _print_routing_diff(rdiff, inhibition, skipped, args) -> None:
             source += f" with the same {', '.join(c.equal)}"
         path = _display(args.new if c.more else args.old)
         for name, value in (("while", source), ("receivers", some(c.receivers)),
-                            ("rule", f"{c.rule}  {path}:{c.line}:{c.col}")):
+                            ("rule", f"{c.rule}  {position(path, c.line, c.col)}")):
             if value:
                 console.print(f"    [dim]{name.ljust(9)}[/dim]   {escape(value)}", soft_wrap=True)
         console.print()
@@ -1194,16 +1232,39 @@ def _print_routing_diff(rdiff, inhibition, skipped, args) -> None:
     console.print(f"  {line}  [dim]· {checked}[/dim]\n", soft_wrap=True)
 
 
+def _skip_group_by_resets(path, loaded) -> None:
+    from .live import forget_group_by_resets
+    for where in forget_group_by_resets(loaded.cfg):
+        line, _ = loaded.locate(where + ".group_by")
+        err_console.print(f"[yellow]note:[/yellow] {escape(_display(path))}:{line}: group_by: "
+                          f"\\[] isn't compared, because Alertmanager leaves it out of the config "
+                          f"it returns", soft_wrap=True)
+
+
 def _cmd_diff(args):
     if args.fail_on_lost and args.no_routing:
         err_console.print("[red]Cannot diff:[/red] --fail-on-lost compares the routing, so it "
                           "doesn't go with --no-routing", soft_wrap=True)
         return 2
-    _, ignore, only, severity = _project_settings(args)
-    old, old_findings = _lint_file(args.old, ignore=ignore, severity=severity,
-                                   only=only or None, **_input_options(args))
-    new, new_findings = _lint_file(args.new, ignore=ignore, severity=severity,
-                                   only=only or None, **_input_options(args))
+    # Alertmanager rewrites its config, so what the checks say about the text isn't comparable
+    running = is_url(args.old) or is_url(args.new)
+    if running and args.no_routing:
+        err_console.print("[red]Cannot diff:[/red] of a running Alertmanager only the routing and "
+                          "the inhibit rules are compared, so --no-routing leaves nothing to "
+                          "compare", soft_wrap=True)
+        return 2
+    options = _input_options(args, args.old, args.new)
+    if running:
+        old, new = (_load_config(path, **options) for path in (args.old, args.new))
+        old_findings, new_findings = [], []
+        if is_url(args.old) != is_url(args.new):
+            _skip_group_by_resets(*(args.new, new) if is_url(args.old) else (args.old, old))
+    else:
+        _, ignore, only, severity = _project_settings(args)
+        old, old_findings = _lint_file(args.old, ignore=ignore, severity=severity,
+                                       only=only or None, **options)
+        new, new_findings = _lint_file(args.new, ignore=ignore, severity=severity,
+                                       only=only or None, **options)
     old_cfg, new_cfg = old.cfg, new.cfg
     if not old_cfg:
         # An empty old file (e.g. the config is new): nothing to fix, and nothing was routed.
@@ -1254,6 +1315,9 @@ def _cmd_diff(args):
             "fixed":  [entry(f) for f in fixed],
             "unchanged": unchanged,
         }
+        if running:
+            doc["findings_skipped"] = ("a running Alertmanager returns its config without comments "
+                                       "and secrets, and with every default filled in")
         if not args.no_routing:
             doc["routing"] = _routing_diff_json(rdiff, inhibition, skipped)
         print(json.dumps(doc, ensure_ascii=False, indent=2))
@@ -1263,8 +1327,16 @@ def _cmd_diff(args):
         tree = None if args.no_routing else mermaid.changed_routes(old_cfg.get("route"),
                                                                    new_cfg.get("route"))
         print(diff_report(_display(args.old), _display(args.new), added, fixed, unchanged,
-                          rdiff, inhibition, skipped, routing=not args.no_routing, tree=tree),
+                          rdiff, inhibition, skipped, routing=not args.no_routing, tree=tree,
+                          findings=not running),
               end="")
+        return code
+
+    if running:
+        console.print("\n  [dim]Compares what happens to alerts: routes, timings and inhibit "
+                      "rules. Not findings, and not the settings inside receivers and time "
+                      "intervals.[/dim]\n", soft_wrap=True)
+        _print_routing_diff(rdiff, inhibition, skipped, args)
         return code
 
     if not added and not fixed:
@@ -1314,8 +1386,23 @@ def _replay_side(cfg: dict, which: str, path: str):
     return side
 
 
+def _replay_login(args, path):
+    """The login for a config that is the address of a running Alertmanager: the one for
+    Prometheus if it is on the same server, as in Mimir. Exits 2 if it can't be used."""
+    if not is_url(path):
+        return None
+    from .httpconfig import Login, same_server
+    if args.prometheus and same_server(args.prometheus, path):
+        login = _login(args)
+        if login is None:
+            sys.exit(2)
+        return login
+    return Login(hint="save its config to a file and replay that, since the login of replay is "
+                      "for Prometheus")
+
+
 def _login(args):
-    """The login for Prometheus from --http-config and --header; None after printing why not."""
+    """The login for the server from --http-config and --header; None after printing why not."""
     from .httpconfig import HTTPConfigError, Login, load
     login = Login()
     if args.http_config:
@@ -1413,7 +1500,7 @@ def _missed_text(missed, loaded, path, quote=str) -> str:
     names = quote(", ".join(missed.intervals))
     if missed.reason == notifications.INHIBITED:
         line, col = loaded.locate(missed.rule)
-        return (f"inhibited by {quote(missed.rule)} ({quote(f'{_display(path)}:{line}:{col}')}) "
+        return (f"inhibited by {quote(missed.rule)} ({quote(position(_display(path), line, col))}) "
                 f"while {quote(_format_labels(missed.source))} fires")
     return {
         notifications.MUTED: f"muted by {names}",
@@ -1536,8 +1623,8 @@ def _cmd_replay(args) -> int:
 
     old = new = None
     if args.old:
-        old, new = (_load_input(path, _read(path), **_input_options(args))
-                    for path in (args.old, args.new))
+        old, new = (_load_config(path, args.input_format, args.matcher_strategy,
+                                 _replay_login(args, path)) for path in (args.old, args.new))
         # as in diff, an empty old file means nothing was routed before
         old_side = _replay_side(old.cfg or {"route": {}}, "old", args.old)
         new_side = _replay_side(new.cfg, "new", args.new)
@@ -1715,9 +1802,18 @@ def main(argv=None):
              "the Alertmanager resource's in the input, else OnNamespace)",
     )
 
-    pc = sub.add_parser("check", parents=[inputs], help="validate one or more config files")
+    server = argparse.ArgumentParser(add_help=False)
+    server.add_argument("--header", type=_header, action="append", metavar="'NAME: VALUE'",
+                        help="for a config that is the address of a running Alertmanager: send it "
+                             "this header, for a login or a tenant; can be repeated")
+    server.add_argument("--http-config", dest="http_config", metavar="FILE",
+                        help="log in to that Alertmanager as this file says: the HTTP client "
+                             "config amtool reads with --http.config.file")
+
+    pc = sub.add_parser("check", parents=[inputs, server], help="validate one or more config files")
     pc.add_argument("files", nargs="+", metavar="file",
-                    help="path(s) to alertmanager.yml, or - for stdin")
+                    help="path(s) to alertmanager.yml, - for stdin, or the address of a running "
+                         "Alertmanager, such as http://alertmanager:9093")
     pc.add_argument("--format", choices=["text", "json", "sarif", "github"], default="text",
                     help="github prints GitHub Actions annotations (::error file=...::)")
     pc.add_argument("--strict", action="store_true", help="exit non-zero on WARN as well")
@@ -1732,10 +1828,10 @@ def main(argv=None):
                     help="Prometheus rule files (or PrometheusRule manifests) to check routes "
                          "and inhibit rules against; quote the glob, repeat the flag for more")
 
-    pd = sub.add_parser("diff", parents=[inputs],
+    pd = sub.add_parser("diff", parents=[inputs, server],
                         help="show findings that changed between two configs")
-    pd.add_argument("old", help="baseline config")
-    pd.add_argument("new", help="updated config")
+    pd.add_argument("old", help="baseline config, or the address of the Alertmanager that runs it")
+    pd.add_argument("new", help="updated config, or such an address")
     pd.add_argument("--format", choices=["text", "json", "markdown"], default="text",
                     help="markdown is a compact report for a pull-request comment")
     pd.add_argument("--ignore", action="append", metavar="CODE",
@@ -1752,8 +1848,9 @@ def main(argv=None):
                          description="Runs the alerts that fired, from Prometheus or a file, "
                                      "through two configs, and shows the ones that lose or gain "
                                      "a receiver. Exits 1 if an alert loses one.")
-    prp.add_argument("old", nargs="?", help="baseline config")
-    prp.add_argument("new", nargs="?", help="updated config")
+    prp.add_argument("old", nargs="?",
+                     help="baseline config, or the address of the Alertmanager that runs it")
+    prp.add_argument("new", nargs="?", help="updated config, or such an address")
     where = prp.add_mutually_exclusive_group(required=True)
     where.add_argument("--prometheus", metavar="URL",
                        help="read the alerts from this Prometheus, e.g. http://prometheus:9090")
@@ -1778,17 +1875,19 @@ def main(argv=None):
     prp.add_argument("--exit-zero", action="store_true", dest="exit_zero",
                      help="exit 0 even if an alert loses a receiver")
 
-    pt = sub.add_parser("tree", parents=[inputs],
+    pt = sub.add_parser("tree", parents=[inputs, server],
                         help="print route tree with matchers, receivers, and issues")
-    pt.add_argument("file", help="path to alertmanager.yml, or - for stdin")
+    pt.add_argument("file", help="path to alertmanager.yml, - for stdin, or the address of a "
+                                 "running Alertmanager")
     pt.add_argument("--ignore", action="append", metavar="CODE",
                     help="skip findings with these codes when annotating the tree")
     pt.add_argument("--format", choices=["text", "mermaid"], default="text",
                     help="mermaid prints a Mermaid flowchart, which GitHub renders in Markdown")
 
-    pr = sub.add_parser("route", parents=[inputs],
+    pr = sub.add_parser("route", parents=[inputs, server],
                         help="show which route(s) and receiver(s) a label set reaches")
-    pr.add_argument("config", help="path to alertmanager.yml, or - for stdin")
+    pr.add_argument("config", help="path to alertmanager.yml, - for stdin, or the address of a "
+                                   "running Alertmanager")
     pr.add_argument("labels", nargs="*", metavar="label=value",
                     help="alert labels, e.g. severity=critical team=infra")
     pr.add_argument("--firing", action="append", metavar="LABELS",
@@ -1801,9 +1900,10 @@ def main(argv=None):
                          "follows, 'sunday 03:00' for the next one, or now")
     pr.add_argument("--format", choices=["text", "json"], default="text")
 
-    ptst = sub.add_parser("test", parents=[inputs],
+    ptst = sub.add_parser("test", parents=[inputs, server],
                           help="run routing unit tests against a config")
-    ptst.add_argument("config", help="path to alertmanager.yml")
+    ptst.add_argument("config", help="path to alertmanager.yml, or the address of a running "
+                                     "Alertmanager")
     ptst.add_argument("tests", nargs="?", help="path to a YAML file with a list of test cases "
                       "(default: the files tests: in .amlint.yml maps the config to)")
     ptst.add_argument("--format", choices=["text", "json"], default="text")

@@ -4,7 +4,7 @@ Differential tests: amlint against the real Alertmanager. Run them with
 the inhibition and notification tests, alertmanager) is not on PATH.
 
     AMLINT_DIFF_SEED       Hypothesis seed (default 0): the same seed generates the same cases
-    AMLINT_DIFF_EXAMPLES   generated configs per routing / validation test (default 300)
+    AMLINT_DIFF_EXAMPLES   generated configs per routing / validation / live test (default 300)
     AMLINT_DIFF_INHIBIT_EXAMPLES   configs for the inhibition test, one Alertmanager each (40)
     AMLINT_DIFF_TIMELINES  alert timelines for the notification test, all at once (100)
 """

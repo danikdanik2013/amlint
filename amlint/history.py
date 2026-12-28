@@ -7,17 +7,14 @@ query therefore has a point at every step the alert was firing at. Points one st
 one alert; a missing step ends it, and the next point starts another.
 """
 
-import http.client
 import json
-import ssl
 import time
-import urllib.error
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Callable, Dict, Iterator, List, Optional, TextIO, Tuple
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode
 
-from .httpconfig import Login
+from .httpconfig import Login, RequestError, get_json, server_address
 
 QUERY = 'ALERTS{alertstate="firing"}'
 DAY = 86400
@@ -138,20 +135,10 @@ def _add(series: dict, step: int, alerts: List[Alert], latest: Dict[tuple, Alert
 
 def _api(url: str) -> str:
     """The query_range endpoint below a Prometheus address, which may have a path."""
-    if "@" in url.split("//", 1)[-1].split("/", 1)[0]:  # don't print this one
-        raise HistoryError("the Prometheus address has a user name or password in it. Put them "
-                           "into a file for --http-config instead")
     try:
-        parts = urlsplit(url)
-        parts.port  # raises ValueError when it isn't a number
-        valid = parts.scheme in ("http", "https") and parts.hostname \
-            and not parts.query and not parts.fragment
-    except ValueError:
-        valid = False
-    if not valid:
-        raise HistoryError(f"{url!r} is not a Prometheus address, such as "
-                           f"http://prometheus:9090")
-    return url.rstrip("/") + "/api/v1/query_range"
+        return server_address(url, "Prometheus", "http://prometheus:9090") + "/api/v1/query_range"
+    except RequestError as e:
+        raise HistoryError(str(e)) from None
 
 
 def _query_range(api: str, start: int, end: int, step: int,
@@ -159,47 +146,16 @@ def _query_range(api: str, start: int, end: int, step: int,
     params = urlencode({"query": QUERY, "start": start, "end": end, "step": step})
     base = api[:-len("/api/v1/query_range")]
     try:
-        with login.open(f"{api}?{params}", TIMEOUT) as response:
-            body = response.read()
-    except urllib.error.HTTPError as e:
-        with e:
-            detail = _error_of(e)
-        if e.code in (401, 403):
-            detail += (". It refused the login or the tenant" if login.headers else
-                       ". It needs a login or a tenant: see --header and --http-config")
-        raise HistoryError(f"{base} answered HTTP {e.code} {e.reason}{detail}") from None
-    except (OSError, http.client.HTTPException) as e:  # URLError is an OSError
-        reason = getattr(e, "reason", None) or e
-        if isinstance(reason, ssl.SSLCertVerificationError):
-            raise HistoryError(f"can't reach Prometheus at {base}: its certificate isn't "
-                               f"trusted: {reason.verify_message}. If a private CA signed it, "
-                               f"give that as ca_file with --http-config") from None
-        reason = getattr(reason, "strerror", None) or reason
-        if "timed out" in str(reason):
-            reason = "it took too long to answer. If the query is too heavy, use a larger --step"
-        raise HistoryError(f"can't reach Prometheus at {base}: "
-                           f"{str(reason) or type(e).__name__}") from None
-    try:
-        doc = json.loads(body)
-    except ValueError:
-        raise HistoryError(f"{base} didn't answer with JSON. Is this the address of "
-                           f"Prometheus itself, and not of a login page or another "
-                           f"service?") from None
+        doc = get_json(login, f"{api}?{params}", base, "Prometheus", TIMEOUT,
+                       ". If the query is too heavy, use a larger --step")
+    except RequestError as e:
+        raise HistoryError(str(e)) from None
     data = doc.get("data") if isinstance(doc, dict) else None
     if not isinstance(data, dict) or doc.get("status") != "success" \
             or not isinstance(data.get("result"), list):
         raise HistoryError(f"{base} didn't answer like Prometheus' API")
     warned = doc.get("warnings")
     return data["result"], [str(w) for w in warned] if isinstance(warned, list) else []
-
-
-def _error_of(response) -> str:
-    """The reason in a Prometheus error answer: {"status": "error", "error": "..."}."""
-    try:
-        doc = json.loads(response.read())
-        return f": {doc['error']}" if doc["error"] else ""
-    except (OSError, http.client.HTTPException, KeyError, TypeError, ValueError):
-        return ""
 
 
 # ── To and from a file ───────────────────────────────────────────────
