@@ -141,6 +141,13 @@ class Amtool:
         output = re.sub(r"time=\S+ level=.*\n?", "", proc.stdout + proc.stderr)
         return proc.returncode == 0, output.strip()
 
+    def check_configs(self, config_paths: Sequence[str]) -> List[str]:
+        """The output of one `amtool check-config` for each of these files."""
+        proc = _run([self.path, *self._flags(), "check-config", *config_paths])
+        outputs = re.split(r"^Checking '.*?'  ", proc.stdout, flags=re.M)[1:]
+        assert len(outputs) == len(config_paths), proc.stdout + proc.stderr
+        return outputs
+
     def routes_test_args(self, config_path: str, labels: Labels) -> List[str]:
         return [self.path, *self._flags(), "config", "routes", "test",
                 f"--config.file={config_path}",
