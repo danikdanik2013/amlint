@@ -339,7 +339,7 @@ amlint route alertmanager.yml team=infra severity=critical alertname=DiskFull
 Here `route.routes[0]` has `continue: true`. So after the alert reaches its critical child,
 `route.routes[1]` is checked too, and matches as well. The last column says where each value
 comes from. `mute_time_intervals` and `active_time_intervals` show up when the matched route
-sets them.
+sets them. To see who is notified at a given time, add [`--at`](#at).
 
 Pass labels as `label=value`. With no labels, amlint routes an alert that has none. Unlike
 `amtool config routes test`, `route` also shows the effective grouping and timings and where
@@ -367,13 +367,16 @@ each comes from, and it needs no Go binary.
 | Flag | What it does |
 |------|--------------|
 | `--firing 'label=value,...'` | Another alert firing at the same time. Repeat for more alerts. Shows whether an inhibit rule mutes this alert ([details](#inhibition)) |
+| `--at 'sunday 03:00'` | Who is notified at this time, given the time intervals of the routes ([details](#at)) |
 | `--format json` | JSON output. `text` is the default |
 | `--input-format`, `--matcher-strategy` | As for [`check`](#check) |
 
 `--format json` prints `labels`, `receivers`, and for every matched route its `path`, the
 effective settings, and `set_by`: the route that set each value. A value missing from
 `set_by` is Alertmanager's default. It also has `firing`, `inhibited` and `inhibited_by`
-(`rule`, `line`, `column`, and the `source` alert that matched).
+(`rule`, `line`, `column`, and the `source` alert that matched). With `--at`, it has the time as
+`at`, the receivers that are `notified`, and for each route what it is `held` back by: a `reason`
+(`muted` or `inactive`) and the `time_intervals`.
 
 **Limits**
 
@@ -431,6 +434,59 @@ The alert is muted when, for some rule:
   no notification for it.
 - An inhibit rule amlint can't evaluate exits `2`, but only when you pass `--firing`.
 
+### Check who gets an alert at a given time { #at }
+
+A route with `mute_time_intervals` or `active_time_intervals` doesn't always notify its receiver.
+`--at` answers "who gets this at 3 am on a Sunday?":
+
+```yaml
+route:
+  receiver: default
+  routes:
+    - matchers: [team="db"]
+      receiver: db-pager
+      continue: true
+    - matchers: [team="db"]
+      receiver: db-slack
+      active_time_intervals: [office-hours]
+time_intervals:
+  - name: office-hours
+    time_intervals:
+      - weekdays: ['monday:friday']
+        times: [{start_time: '09:00', end_time: '18:00'}]
+        location: Europe/Kyiv
+```
+
+```bash
+amlint route alertmanager.yml team=db --at 'sunday 03:00'
+```
+
+```
+  Labels  team=db
+  At      Sunday 2027-01-03 03:00 UTC  ·  Sunday 2027-01-03 05:00 Europe/Kyiv
+  ...
+────────────────────────────────────────
+  Held back: db-slack, outside office-hours
+  Delivered to: db-pager
+  A receiver held back gets the alert once its time intervals allow it, if it still fires then.
+```
+
+| Time | Means |
+|------|-------|
+| `2026-12-27 03:00` | That moment in **UTC**, which is also what Alertmanager uses for an interval without `location:` |
+| `2026-12-27 03:00 Europe/Kyiv` | The same, in a time zone. An offset works too: `2026-12-27T03:00+02:00` |
+| `sunday 03:00` | The next Sunday, today included. Also with a time zone |
+| `now` | This moment |
+
+- The output repeats the time in the time zone of the route's intervals, when that is another one.
+- It is about a notification sent at that moment. Grouping still delays a new alert by
+  `group_wait`. To see when alerts that really fired arrived, use [`replay`](#replay).
+- With `--firing` too, an inhibited alert reaches nobody, whatever the time.
+- A time interval that isn't defined, or that Alertmanager would refuse to load, exits `2`, but
+  only when you pass `--at`.
+- `location: Local` is read as the time zone of your machine, which may not be Alertmanager's.
+  amlint prints a note then.
+
 ## Test your routing { #test }
 
 `test` runs unit tests for your routing tree. For each set of alert labels, you state which
@@ -473,6 +529,8 @@ Each case has `labels:`, an optional `name:`, and exactly one of these assertion
 | `receiver: name` | exactly this one receiver |
 | `receivers: [a, b]` | exactly these receivers, in this order (`continue: true` fan-out follows definition order) |
 | `drop: true` | no receiver at all |
+
+With [`time:`](#time-in-tests), only the receivers that are notified at that time count.
 
 The cases can also sit under a top-level `tests:` key.
 
@@ -531,7 +589,9 @@ amlint test alertmanager.yml                    # runs routing-tests.yml
 
 `--format json` gives one object per case, with `passed`, `expected`, `actual`, `missing`,
 `unexpected`, the matched `routes`, and the inhibition fields (`firing`,
-`expected_inhibited`, `inhibited`, `inhibited_by`). A malformed case has `error` instead.
+`expected_inhibited`, `inhibited`, `inhibited_by`). `time` is the time of the case, and `held`
+lists the receivers that time intervals hold back then, each with `reason` and `time_intervals`. A
+malformed case has `error` instead.
 
 ### Test inhibition { #inhibition-in-tests }
 
@@ -568,6 +628,45 @@ A case can list `firing:`, the labels of other alerts firing at the same time, a
      inhibited: expected no, actual yes
        by inhibit_rules[1]  ·  alertmanager.yml:42:5  ·  while firing: alertname=NodeDown, instance=db-1
      routes:    route.routes[2]
+```
+
+### Test a given time { #time-in-tests }
+
+With `time:`, a case checks who is notified at that moment, as [`route --at`](#at) does. A receiver
+that a time interval holds back doesn't count as reached:
+
+```yaml
+- name: at night only the pager
+  labels: {team: db}
+  time: 2026-12-27 03:00 Europe/Kyiv
+  expect: [db-pager]
+
+- name: Slack too in office hours
+  labels: {team: db}
+  time: 2026-12-28 10:00 Europe/Kyiv
+  expect: [db-pager, db-slack]
+```
+
+- The time is UTC unless a time zone or an offset follows.
+- It needs a date. `sunday 03:00` and `now` don't work here, since the result could depend on the
+  day you run the tests.
+- Without `time:`, a case ignores time intervals, as before.
+- `drop: true` passes when nobody is notified at that time.
+- `inhibited:` is a check of its own: `expect:` still lists the receivers the alert would reach if
+  it weren't inhibited.
+- A route that is held back still counts for [coverage](#coverage).
+
+A failing case names the intervals. Had the first case expected `db-slack` too:
+
+```
+  ✗  at night only the pager
+     labels:    team=db
+     time:      Sunday 2026-12-27 03:00 Europe/Kyiv
+     expected:  db-pager, db-slack
+     actual:    db-pager
+       - db-slack  expected, not delivered
+     held back: db-slack, outside office-hours
+     routes:    route.routes[0], route.routes[1]
 ```
 
 ### Measure route coverage { #coverage }

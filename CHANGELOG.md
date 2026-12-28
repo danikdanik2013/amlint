@@ -34,6 +34,13 @@
   [loses a receiver](https://danikdanik2013.github.io/amlint/usage/#fail-on-lost). The GitHub
   Action has the same as `fail-on-lost`. Without it, `diff` and the PR comment only say how many
   changes lose one.
+- `amlint route --at 'sunday 03:00'` shows
+  [who is notified at that time](https://danikdanik2013.github.io/amlint/usage/#at), and which
+  receivers `mute_time_intervals` or `active_time_intervals` hold back. It also takes
+  `2026-12-27 03:00 Europe/Kyiv` or `now`.
+- `time:` in a case of the `amlint test` file
+  [checks the same](https://danikdanik2013.github.io/amlint/usage/#time-in-tests), so you can test
+  that only the pager is notified at night.
 
 ### Changed
 - `amlint test` fails a case that has a key it doesn't know, with the line and the key you

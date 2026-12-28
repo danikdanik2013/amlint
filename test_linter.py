@@ -1992,8 +1992,8 @@ def test_cli_test_unknown_keys_fail_with_a_hint(tmp_path, capsys, wrap):
         f"{at(4)}: unknown key inhibitted:, did you mean inhibited:?",
         f"{at(5)}: unknown key lables:, did you mean labels:?",
         f"{at(8)}: unknown key Recievers:, did you mean receivers:?",
-        f"{at(12)}: unknown key severity:. A case can have name:, labels:, firing:, inhibited: "
-        f"and one of expect:, receiver:, receivers:, drop:",
+        f"{at(12)}: unknown key severity:. A case can have name:, labels:, firing:, inhibited:, "
+        f"time: and one of expect:, receiver:, receivers:, drop:",
         f"{at(14)}: unknown key label:, did you mean labels:?",
         None,
     ]
@@ -5592,6 +5592,307 @@ def test_time_zone_that_cannot_be_loaded():
     from amlint.timeintervals import IntervalError, zone
     with pytest.raises(IntervalError, match="can't load the time zone Mars/Olympus"):
         zone("Mars/Olympus")
+
+
+# ── amlint route --at, and time: in the tests file ───────────────────
+
+_NOW = "2026-12-28 17:13"  # a Monday
+
+
+@pytest.mark.parametrize("text, utc, shown", [
+    ("2026-12-27 03:00", "2026-12-27 03:00", "Sunday 2026-12-27 03:00 UTC"),
+    ("2026-12-27T03:00:59.5Z", "2026-12-27 03:00", "Sunday 2026-12-27 03:00 UTC"),
+    (" 2026-12-27  3:00  UTC ", "2026-12-27 03:00", "Sunday 2026-12-27 03:00 UTC"),
+    ("2026-12-27 01:00+02:00", "2026-12-26 23:00", "Sunday 2026-12-27 01:00 UTC+02:00"),
+    ("2026-12-27 01:00 -0330", "2026-12-27 04:30", "Sunday 2026-12-27 01:00 UTC-03:30"),
+    ("2026-07-05 03:00 Europe/Kyiv", "2026-07-05 00:00", "Sunday 2026-07-05 03:00 Europe/Kyiv"),
+    ("2026-12-27 03:00 America/New_York", "2026-12-27 08:00",
+     "Sunday 2026-12-27 03:00 America/New_York"),
+    # the clocks go forward from 03:00 to 04:00, so there is no 03:30
+    ("2026-03-29 03:30 Europe/Kyiv", "2026-03-29 01:30", "Sunday 2026-03-29 04:30 Europe/Kyiv"),
+    ("now", "2026-12-28 17:13", "Monday 2026-12-28 17:13 UTC"),
+    ("sunday 03:00", "2027-01-03 03:00", "Sunday 2027-01-03 03:00 UTC"),
+    ("Mon 17:14", "2026-12-28 17:14", "Monday 2026-12-28 17:14 UTC"),
+    ("monday 17:13", "2027-01-04 17:13", "Monday 2027-01-04 17:13 UTC"),
+    ("tuesday 02:00 Asia/Tokyo", "2026-12-28 17:00", None),  # it is 02:13 on Tuesday there
+])
+def test_parse_when(text, utc, shown):
+    import datetime
+    import zoneinfo
+
+    from amlint.timeintervals import describe, parse_when
+    if "/" in text and not zoneinfo.available_timezones():
+        pytest.skip("no time zone database")
+    now = datetime.datetime.strptime(_NOW + "+0000", "%Y-%m-%d %H:%M%z")
+    when = parse_when(text, now)
+    if shown is None:  # the next one is in a week
+        utc, shown = "2027-01-04 17:00", "Tuesday 2027-01-05 02:00 Asia/Tokyo"
+    assert when.astimezone(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M") == utc
+    assert describe(when) == shown
+    if text[0].isalpha():
+        with pytest.raises(ValueError, match="expected a date and a time"):
+            parse_when(text)
+    else:
+        assert parse_when(text) == when
+
+
+@pytest.mark.parametrize("text, message", [
+    ("", "expected a date and a time"),
+    ("03:00", "expected a date and a time"),
+    ("2026-12-27", "expected a date and a time"),
+    ("2026-12-27 3am", "expected a date and a time"),
+    ("someday 03:00", "expected a date and a time"),
+    ("27.12.2026 03:00", "expected a date and a time"),
+    ("2026-12-27 03:00 +02:00 Europe/Kyiv", "expected a date and a time"),
+    ("2026-02-30 03:00", "day"),
+    ("2026-12-27 25:00", "hour"),
+    ("2026-12-27 03:00 Mars/Olympus", "time zone Mars/Olympus"),
+    ("0001-01-01 03:00", "year"),
+    ("9999-12-31 23:00", "year"),
+])
+def test_parse_when_rejects(text, message):
+    import datetime
+
+    from amlint.timeintervals import parse_when
+    with pytest.raises(ValueError, match=message):
+        parse_when(text, datetime.datetime.now(datetime.timezone.utc))
+
+
+_TIMED = """\
+route:
+  receiver: default
+  routes:
+    - matchers: [team="db"]
+      receiver: db-pager
+      continue: true
+      active_time_intervals: [nights, weekends]
+    - matchers: [team="db"]
+      receiver: db-slack
+      mute_time_intervals: [nights]
+receivers: [{name: default}, {name: db-pager}, {name: db-slack}]
+inhibit_rules:
+  - source_matchers: [alertname="Down"]
+    target_matchers: [severity="warning"]
+time_intervals:
+  - name: nights
+    time_intervals:
+      - times: [{start_time: "00:00", end_time: "06:00"}]
+  - name: weekends
+    time_intervals: [{weekdays: ['saturday:sunday']}]
+"""
+
+
+@pytest.mark.parametrize("at, notified, held", [
+    ("2026-12-28 03:00", ["db-pager"], {"db-slack": ("muted", ["nights"])}),
+    ("2026-12-28 12:00", ["db-slack"], {"db-pager": ("inactive", ["nights", "weekends"])}),
+    ("2026-12-27 12:00", ["db-pager", "db-slack"], {}),
+    ("2026-12-28 05:59", ["db-pager"], {"db-slack": ("muted", ["nights"])}),
+    ("2026-12-28 06:00", ["db-slack"], {"db-pager": ("inactive", ["nights", "weekends"])}),
+    ("2026-12-28 05:00 +02:00", ["db-pager"], {"db-slack": ("muted", ["nights"])}),
+    (None, None, {}),
+])
+def test_cli_route_at_json(tmp_path, capsys, at, notified, held):
+    path = tmp_path / "am.yml"
+    path.write_text(_TIMED)
+    argv = ["route", str(path), "team=db", "--format", "json"] + (["--at", at] if at else [])
+    assert main(argv) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["receivers"] == ["db-pager", "db-slack"]
+    assert data["notified"] == notified
+    assert {r["receiver"]: (r["held"]["reason"], r["held"]["time_intervals"])
+            for r in data["routes"] if r["held"]} == held
+    assert (data["at"] is None) == (at is None)
+    if at == "2026-12-28 05:00 +02:00":
+        assert data["at"] == "2026-12-28T05:00:00+02:00"
+
+
+def test_cli_route_at_text(tmp_path, capsys):
+    path = tmp_path / "am.yml"
+    path.write_text(_TIMED)
+
+    def ending(*argv):
+        assert main(["route", str(path), "team=db", *argv]) == 0
+        out = capsys.readouterr().out
+        return out, [line.strip() for line in out[out.rindex("─"):].splitlines()[1:] if line]
+    out, lines = ending("--at", "2026-12-28 03:00")
+    assert "\n  At      Monday 2026-12-28 03:00 UTC\n" in out
+    assert lines == ["Held back: db-slack, muted by nights",
+                     "Delivered to: db-pager",
+                     "A receiver held back gets the alert once its time intervals allow it, if it "
+                     "still fires then."]
+    out, lines = ending("--at", "2026-12-28 12:00")
+    assert lines[:2] == ["Held back: db-pager, outside nights, weekends", "Delivered to: db-slack"]
+    assert ending("--at", "2026-12-27 12:00")[1] == ["Delivered to: db-pager, db-slack"]
+    # inhibited: nobody hears of it, whatever the time
+    _, lines = ending("severity=warning", "--firing", "alertname=Down", "--at", "2026-12-28 03:00")
+    assert lines[0].startswith("Inhibited by inhibit_rules[0]")
+    assert "Delivered to" not in "".join(lines)
+    # without --at, amlint says that the time matters
+    assert ending()[1] == [
+        "Delivered to: db-pager, db-slack",
+        "Its time intervals can hold the alert back. To see when, add a time: --at 'sunday 03:00'"]
+
+
+def test_cli_route_at_nobody_and_no_intervals(tmp_path, capsys):
+    path = tmp_path / "am.yml"
+    path.write_text(_TIMED.replace("      continue: true\n", ""))
+    assert main(["route", str(path), "team=db", "--at", "2026-12-28 12:00"]) == 0
+    out = capsys.readouterr().out
+    assert ("Held back: db-pager, outside nights, weekends\n"
+            "  Nobody is notified at this time.\n") in out
+    assert "Delivered to" not in out
+    assert main(["route", str(path), "team=web", "--at", "now"]) == 0
+    assert "Delivered to: default\n" in capsys.readouterr().out
+    assert main(["route", str(path), "team=web"]) == 0
+    assert "--at" not in capsys.readouterr().out
+
+
+def test_cli_route_at_shows_the_time_where_the_intervals_are(tmp_path, capsys):
+    import zoneinfo
+    if not zoneinfo.available_timezones():
+        pytest.skip("no time zone database")
+    path = tmp_path / "am.yml"
+    path.write_text(_TIMED.replace("- times:", "- location: Asia/Tokyo\n        times:"))
+
+    def at(text):
+        assert main(["route", str(path), "team=db", "--at", text]) == 0
+        return capsys.readouterr().out.split("  At      ")[1].splitlines()[0]
+    assert at("2026-12-27 16:00") == ("Sunday 2026-12-27 16:00 UTC  ·  "
+                                      "Monday 2026-12-28 01:00 Asia/Tokyo")
+    assert at("2026-12-28 01:00 Asia/Tokyo") == ("Monday 2026-12-28 01:00 Asia/Tokyo  ·  "
+                                                 "Sunday 2026-12-27 16:00 UTC")
+
+
+@pytest.mark.parametrize("edit, at, message", [
+    (("", ""), "3am", "Invalid --at '3am': expected a date and a time, such as '2026-12-27 03:00' "
+                      "or '2026-12-27 03:00 Europe/Kyiv', a day of the week, such as "
+                      "'sunday 03:00', or now"),
+    (("name: weekends", "name: holidays"), "now",
+     "Cannot simulate time intervals: route.routes[0]: time interval 'weekends' is not defined"),
+    (('"06:00"', '"25:00"'), "now",
+     "Cannot simulate time intervals: time_intervals[0]: time interval 'nights' is not valid; "
+     "`amlint check` says why"),
+])
+def test_cli_route_at_errors(tmp_path, capsys, edit, at, message):
+    path = tmp_path / "am.yml"
+    path.write_text(_TIMED.replace(*edit))
+    assert main(["route", str(path), "team=db", "--at", at]) == 2
+    out, err = capsys.readouterr()
+    assert out == "" and err.startswith(message)
+    if edit[0]:  # it only matters with a time
+        assert main(["route", str(path), "team=db"]) == 0
+
+
+_TIMED_TESTS = """\
+- name: at night only the pager
+  labels: {team: db}
+  time: 2026-12-28 03:00
+  expect: [db-pager]
+- {name: by day only Slack, labels: {team: db}, time: 2026-12-28T12:00:00Z, receiver: db-slack}
+- name: both on Sunday
+  labels: {team: db}
+  time: 2026-12-27 12:00:00
+  receivers: [db-pager, db-slack]
+- {name: without a time, labels: {team: db}, expect: [db-pager, db-slack]}
+- name: inhibited at night too
+  labels: {team: db, severity: warning}
+  time: 2026-12-28 03:00
+  firing: [{alertname: Down}]
+  inhibited: true
+  expect: [db-pager]
+"""
+
+
+def test_cli_test_time(tmp_path, capsys):
+    path, tests = tmp_path / "am.yml", tmp_path / "tests.yml"
+    path.write_text(_TIMED)
+    tests.write_text(_TIMED_TESTS)
+    argv = ["test", str(path), str(tests)]
+    assert main(argv) == 0
+    assert "5 passed" in capsys.readouterr().out
+    assert main(argv + ["--format", "json"]) == 0
+    results = json.loads(capsys.readouterr().out)
+    assert [r["time"] for r in results] == [
+        "2026-12-28 03:00", "2026-12-28T12:00:00Z", "2026-12-27 12:00:00", None, "2026-12-28 03:00"]
+    assert [r["held"] for r in results[:4]] == [
+        [{"receiver": "db-slack", "reason": "muted", "time_intervals": ["nights"]}],
+        [{"receiver": "db-pager", "reason": "inactive", "time_intervals": ["nights", "weekends"]}],
+        [], []]
+
+
+def test_cli_test_time_covers_the_routes_that_are_held_back(tmp_path, capsys):
+    path, tests = tmp_path / "am.yml", tmp_path / "tests.yml"
+    path.write_text(_TIMED)
+    tests.write_text("- {labels: {team: db}, time: 2026-12-28 03:00, expect: [db-pager]}\n")
+    assert main(["test", str(path), str(tests), "--coverage"]) == 0
+    assert "3 of 3 routes" in capsys.readouterr().out
+
+
+def test_cli_test_time_failure_says_who_was_held_back(tmp_path, capsys):
+    path, tests = tmp_path / "am.yml", tmp_path / "tests.yml"
+    path.write_text(_TIMED)
+    tests.write_text(_TIMED_TESTS.replace("expect: [db-pager]", "expect: [db-slack]", 1))
+    assert main(["test", str(path), str(tests)]) == 1
+    assert """
+  ✗  at night only the pager
+     labels:    team=db
+     time:      Monday 2026-12-28 03:00 UTC
+     expected:  db-slack
+     actual:    db-pager
+       - db-slack  expected, not delivered
+       + db-pager  delivered, not expected
+     held back: db-slack, muted by nights
+     routes:    route.routes[0], route.routes[1]
+""" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("time, message", [
+    ("sunday 03:00", "time: expected a date and a time, such as '2026-12-27 03:00' or "
+                     "'2026-12-27 03:00 Europe/Kyiv'"),
+    ("now", "time: expected a date and a time"),
+    ("13:30", "time: expected a date and a time"),  # a number, in YAML 1.1
+    ("", "time: expected a date and a time"),
+    ("2026-12-27", "time: expected a date and a time"),
+    ("[2026-12-27 03:00]", "time: expected a date and a time"),
+    ("2026-02-30 03:00", "time: day"),
+])
+def test_cli_test_bad_time(tmp_path, capsys, time, message):
+    path, tests = tmp_path / "am.yml", tmp_path / "tests.yml"
+    path.write_text(_TIMED)
+    tests.write_text(f"- {{labels: {{team: db}}, expect: [db-pager], time: {time}}}\n")
+    assert main(["test", str(path), str(tests), "--format", "json"]) == 1
+    [r] = json.loads(capsys.readouterr().out)
+    assert r["error"].startswith(message)
+
+
+def test_cli_test_time_with_intervals_it_cannot_read(tmp_path, capsys):
+    path, tests = tmp_path / "am.yml", tmp_path / "tests.yml"
+    path.write_text(_TIMED.replace("name: weekends", "name: holidays"))
+    tests.write_text(_TIMED_TESTS)
+    assert main(["test", str(path), str(tests)]) == 2
+    assert "time interval 'weekends' is not defined" in capsys.readouterr().err
+    tests.write_text("- {labels: {team: db}, expect: [db-pager, db-slack]}\n")
+    assert main(["test", str(path), str(tests)]) == 0
+
+
+def test_cli_test_keeps_labels_that_look_like_times(tmp_path, capsys):
+    path, tests = tmp_path / "am.yml", tmp_path / "tests.yml"
+    path.write_text("route: {receiver: a, routes: [{matchers: ['at=\"2026-12-27T03:00:00Z\"'], "
+                    "receiver: b}]}\n")
+    tests.write_text("- {labels: {at: 2026-12-27T03:00:00Z}, expect: [b]}\n")
+    assert main(["test", str(path), str(tests)]) == 0
+
+
+def test_local_time_intervals_are_noted_with_a_time(tmp_path, capsys):
+    path, tests = tmp_path / "am.yml", tmp_path / "tests.yml"
+    path.write_text(_TIMED.replace("- times:", "- location: Local\n        times:"))
+    tests.write_text("- {labels: {}, expect: [default], time: 2026-12-27 03:00}\n")
+    note = f"note: {path}: location: Local is read as this machine's time zone"
+    for argv in (["route", str(path), "--at", "now"], ["test", str(path), str(tests)]):
+        assert main(argv) == 0
+        assert capsys.readouterr().err.startswith(note)
+    assert main(["route", str(path)]) == 0
+    assert capsys.readouterr().err == ""
 
 
 def test_bad_time_interval_names_and_location_hint():

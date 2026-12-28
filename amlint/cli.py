@@ -517,6 +517,34 @@ def _inhibitor(cfg: dict):
         return None
 
 
+def _schedule(cfg: dict, path):
+    """Schedule for the time intervals of the config's routes, or None after printing why it
+    can't be built."""
+    from .notifications import Schedule
+    try:
+        schedule = Schedule(cfg)
+    except RoutingError as e:
+        err_console.print(f"[red]Cannot simulate time intervals:[/red] {escape(str(e))}",
+                          soft_wrap=True)
+        return None
+    if schedule.local_time:
+        _note_local_time(path)
+    return schedule
+
+
+def _note_local_time(path) -> None:
+    err_console.print(f"[yellow]note:[/yellow] {escape(_display(path))}: location: Local is read "
+                      f"as this machine's time zone, which may not be Alertmanager's",
+                      soft_wrap=True)
+
+
+def _held_back(schedule, matches, when) -> list:
+    """For each match, what holds its receiver back at `when`, as a Missed, or None."""
+    from .notifications import Missed
+    muting = [schedule.muting(m.opts, when.timestamp()) for m in matches]
+    return [why and Missed(m.receiver, *why) for m, why in zip(matches, muting)]
+
+
 def _inhibition_json(inhibition, smap):
     if inhibition is None:
         return None
@@ -579,6 +607,17 @@ def _cmd_route(args) -> int:
             )
             return 2
         firing.append(alert)
+    when = None
+    if args.at is not None:
+        from datetime import datetime, timezone
+
+        from .timeintervals import describe, parse_when
+        try:
+            when = parse_when(args.at, datetime.now(timezone.utc))
+        except ValueError as e:
+            err_console.print(f"[red]Invalid --at[/red] '{escape(args.at)}': {escape(str(e))}",
+                              soft_wrap=True)
+            return 2
 
     loaded = _load_input(args.config, _read(args.config), **_input_options(args))
     cfg = loaded.cfg
@@ -593,12 +632,24 @@ def _cmd_route(args) -> int:
         inhibition = inhibitor.inhibited_by(labels, firing)
     smap = loaded if inhibition else None
     matches = router.match(labels)
+    held = [None] * len(matches)
+    if when:
+        schedule = _schedule(cfg, args.config)
+        if schedule is None:
+            return 2
+        held = _held_back(schedule, matches, when)
+    receivers = _receivers_of(matches)
+    notified = _receivers_of(m for m, why in zip(matches, held) if not why)
 
     if args.format == "json":
         print(json.dumps({
             "labels": labels,
-            "receivers": _receivers_of(matches),
-            "routes": [_route_match_json(m) for m in matches],
+            "at": when and when.isoformat(),
+            "receivers": receivers,
+            "notified": ([] if inhibition else notified) if when else None,
+            "routes": [{**_route_match_json(m), "held": why and {
+                "reason": why.reason, "time_intervals": list(why.intervals),
+            }} for m, why in zip(matches, held)],
             "firing": firing,
             "inhibited": inhibition is not None,
             "inhibited_by": _inhibition_json(inhibition, smap),
@@ -609,6 +660,15 @@ def _cmd_route(args) -> int:
     console.print(f"  [bold]Labels[/bold]  {escape(_format_labels(labels))}")
     for alert in firing:
         console.print(f"  [bold]Firing[/bold]  {escape(_format_labels(alert))}")
+    if when:
+        # also where the intervals are, if the clocks show another time there
+        moments = [when]
+        for place in (z for m in matches for z in schedule.zones(m.opts)):
+            there = when.astimezone(place)
+            if there.utcoffset() not in [t.utcoffset() for t in moments]:
+                moments.append(there)
+        console.print(f"  [bold]At[/bold]      {escape('  ·  '.join(map(describe, moments)))}",
+                      soft_wrap=True)
     for n, m in enumerate(matches, 1):
         here = m.path[-1]
         console.print()
@@ -642,7 +702,6 @@ def _cmd_route(args) -> int:
         console.print(Padding(grid, (0, 0, 0, 4), expand=False))
     console.print()
     console.print(Rule(style="dim"))
-    receivers = _receivers_of(matches)
     if inhibition:
         line, col = smap.locate(inhibition.rule)
         console.print(
@@ -657,10 +716,22 @@ def _cmd_route(args) -> int:
             console.print("  [yellow]No receiver, and inhibited: the alert would not be "
                           "delivered.[/yellow]\n")
         return 0
-    if receivers:
-        console.print(f"  Delivered to: [bold]{escape(', '.join(receivers))}[/bold]")
+    for why in filter(None, held):
+        console.print(f"  [yellow]Held back:[/yellow] {escape(why.receiver)}, "
+                      f"{_missed_text(why, loaded, args.config, escape)}", soft_wrap=True)
+    if notified:
+        console.print(f"  Delivered to: [bold]{escape(', '.join(notified))}[/bold]")
+    elif receivers:
+        console.print("  [bold yellow]Nobody is notified at this time.[/bold yellow]")
     else:
         console.print("  [yellow]No receiver: the alert would not be delivered.[/yellow]")
+    if any(held):
+        console.print("  [dim]A receiver held back gets the alert once its time intervals allow "
+                      "it, if it still fires then.[/dim]", soft_wrap=True)
+    elif not when and any(m.opts.mute_time_intervals or m.opts.active_time_intervals
+                          for m in matches):
+        console.print("  [dim]Its time intervals can hold the alert back. To see when, add a "
+                      "time: --at 'sunday 03:00'[/dim]", soft_wrap=True)
     if firing:
         noun = "alert" if len(firing) == 1 else "alerts"
         console.print(f"  [dim]Not inhibited by the {len(firing)} firing {noun}.[/dim]")
@@ -669,7 +740,7 @@ def _cmd_route(args) -> int:
 
 
 _TEST_ASSERTIONS = ("expect", "receiver", "receivers", "drop")
-_TEST_KEYS = ("name", "labels", "firing", "inhibited") + _TEST_ASSERTIONS
+_TEST_KEYS = ("name", "labels", "firing", "inhibited", "time") + _TEST_ASSERTIONS
 
 
 class _Mapping(dict):
@@ -686,6 +757,8 @@ class _TestsLoader(yaml.SafeLoader):
 
 
 _TestsLoader.add_constructor("tag:yaml.org,2002:map", _TestsLoader.construct_yaml_map)
+# a date or a time stays the text it is written as
+_TestsLoader.add_constructor("tag:yaml.org,2002:timestamp", _TestsLoader.construct_scalar)
 
 
 def _load_test_cases(path):
@@ -705,7 +778,7 @@ def _unknown_test_key(path, case):
     key = next(key for key, _ in case.node.value if key.value not in _TEST_KEYS)
     close = difflib.get_close_matches(key.value.lower(), _TEST_KEYS, n=1)
     hint = f", did you mean {close[0]}:?" if close else (
-        ". A case can have name:, labels:, firing:, inhibited: and one of "
+        ". A case can have name:, labels:, firing:, inhibited:, time: and one of "
         + ", ".join(f"{k}:" for k in _TEST_ASSERTIONS))
     return f"{_display(path)}:{key.start_mark.line + 1}: unknown key {key.value}:{hint}"
 
@@ -714,7 +787,7 @@ def _test_error(name: str, labels: dict, error: str):
     return {"name": name, "labels": labels, "passed": False, "error": error}, []
 
 
-def _run_test_case(router, inhibitor, smap, i: int, case, error=None):
+def _run_test_case(router, inhibitor, schedule, smap, i: int, case, error=None):
     """(result, matches) of one case; matches is empty when the case is malformed. `error` is
     what is wrong with its keys."""
     if not isinstance(case, dict):
@@ -740,11 +813,19 @@ def _run_test_case(router, inhibitor, smap, i: int, case, error=None):
     firing = [{str(k): _scalar(v) for k, v in a.items()} for a in firing]
     if "inhibited" in case and not isinstance(case["inhibited"], bool):
         return _test_error(name, labels, "inhibited: must be true or false")
+    when = None
+    if "time" in case:
+        from .timeintervals import parse_when
+        try:
+            when = parse_when(case["time"] if isinstance(case["time"], str) else "")
+        except ValueError as e:
+            return _test_error(name, labels, f"time: {e}")
     # with firing: and no inhibited:, the case expects the alert to get through
     expect_inhibited = case.get("inhibited", False if "firing" in case else None)
 
     matches = router.match(labels)
-    actual = _receivers_of(matches)
+    held = _held_back(schedule, matches, when) if when else [None] * len(matches)
+    actual = _receivers_of(m for m, why in zip(matches, held) if not why)
     inhibition = inhibitor.inhibited_by(labels, firing) if firing else None
     expected, missing, unexpected, ordered, routed_ok = None, [], [], False, True
     if "expect" in case:
@@ -776,6 +857,8 @@ def _run_test_case(router, inhibitor, smap, i: int, case, error=None):
         "expected_inhibited": expect_inhibited,
         "inhibited": inhibition is not None,
         "inhibited_by": _inhibition_json(inhibition, smap),
+        "time": case.get("time"),
+        "held": [_missed_json(why, smap) for why in held if why],
     }, matches
 
 
@@ -794,6 +877,9 @@ def _print_test_result(r: dict, config: str) -> None:
         console.print(f"     [dim]labels:[/dim]    {escape(_format_labels(r['labels']))}")
         for alert in r["firing"]:
             console.print(f"     [dim]firing:[/dim]    {escape(_format_labels(alert))}")
+        if r["time"]:
+            from .timeintervals import describe, parse_when
+            console.print(f"     [dim]time:[/dim]      {escape(describe(parse_when(r['time'])))}")
         if r["expected"] is not None:
             console.print(f"     [dim]expected:[/dim]  {escape(r['expected'])}")
             console.print(f"     [dim]actual:[/dim]    {escape(r['actual'])}")
@@ -808,6 +894,11 @@ def _print_test_result(r: dict, config: str) -> None:
                 "       [dim]same receivers, different order (receivers: is "
                 "order-sensitive, expect: is not)[/dim]"
             )
+        for h in r["held"]:
+            from .notifications import Missed
+            why = Missed(h["receiver"], h["reason"], tuple(h["time_intervals"]))
+            console.print(f"     [dim]held back:[/dim] {escape(why.receiver)}, "
+                          f"{_missed_text(why, None, config, escape)}", soft_wrap=True)
         if r["expected_inhibited"] is not None:
             console.print(f"     [dim]inhibited:[/dim] expected {_yes_no(r['expected_inhibited'])}"
                           f", actual {_yes_no(r['inhibited'])}")
@@ -900,15 +991,20 @@ def _cmd_test(args) -> int:
             return 2
         cases += part
 
-    inhibitor = None
+    inhibitor = schedule = None
     if any(isinstance(case, dict) and "firing" in case for case, _ in cases):
         inhibitor = _inhibitor(cfg)
         if inhibitor is None:
             return 2
+    if any(isinstance(case, dict) and "time" in case for case, _ in cases):
+        schedule = _schedule(cfg, args.config)
+        if schedule is None:
+            return 2
     coverage = args.coverage or args.fail_under is not None
     smap = loaded if coverage or inhibitor is not None else None
 
-    runs = [_run_test_case(router, inhibitor, smap, i, *case) for i, case in enumerate(cases)]
+    runs = [_run_test_case(router, inhibitor, schedule, smap, i, *case)
+            for i, case in enumerate(cases)]
     results = [r for r, _ in runs]
     cov = route_coverage(router, (matches for _, matches in runs)) if coverage else None
     below = (cov is not None and args.fail_under is not None
@@ -1214,9 +1310,7 @@ def _replay_side(cfg: dict, which: str, path: str):
                           f"({escape(_display(path))}): {escape(str(e))}", soft_wrap=True)
         return None
     if side.local_time:
-        err_console.print(f"[yellow]note:[/yellow] {escape(_display(path))}: location: Local is "
-                          f"read as this machine's time zone, which may not be Alertmanager's",
-                          soft_wrap=True)
+        _note_local_time(path)
     return side
 
 
@@ -1701,6 +1795,10 @@ def main(argv=None):
                     help="another alert firing at the same time, e.g. "
                          "'alertname=NodeDown,instance=a' (repeat the flag for more); shows "
                          "whether an inhibit rule mutes this alert")
+    pr.add_argument("--at", metavar="TIME",
+                    help="who is notified at this time, given the time intervals of the routes: "
+                         "'2026-12-27 03:00', in UTC unless a time zone such as Europe/Kyiv "
+                         "follows, 'sunday 03:00' for the next one, or now")
     pr.add_argument("--format", choices=["text", "json"], default="text")
 
     ptst = sub.add_parser("test", parents=[inputs],

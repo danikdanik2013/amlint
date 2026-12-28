@@ -15,10 +15,8 @@ from math import inf
 from typing import Dict, List, Mapping, Sequence, Tuple
 
 from .history import Alert, History
-from .linter import _interval_users, _time_intervals
-from .notifications import NOT_ROUTED, Fate, Firing, Missed, Notification, Notifier
-from .routing import Inhibitor, Router, RoutingError
-from .timeintervals import Entry, IntervalError, zone
+from .notifications import NOT_ROUTED, Fate, Firing, Missed, Notification, Notifier, Schedule
+from .routing import Inhibitor, Router
 
 
 @dataclass
@@ -49,12 +47,10 @@ class Side:
     """One of the two configs. Raises RoutingError when it can't be simulated."""
 
     def __init__(self, cfg: dict) -> None:
-        intervals = _used_intervals(cfg)
+        schedule = Schedule(cfg)
         self.notifier = Notifier(cfg, Router(cfg.get("route")),
-                                 Inhibitor(cfg.get("inhibit_rules")), intervals)
-        # "Local" is the time zone of the machine Alertmanager runs on
-        self.local_time = any(e.location == "Local"
-                              for entries in intervals.values() for e in entries)
+                                 Inhibitor(cfg.get("inhibit_rules")), schedule)
+        self.local_time = schedule.local_time
 
     def play(self, history: History) -> Tuple[List[Outcome], Mapping[Tuple[str, str], int]]:
         """The outcome of each alert, and how many notifications each (receiver, integration)
@@ -71,30 +67,6 @@ class Side:
             counts[n.integration.receiver, n.integration.kind] += 1
         fates = self.notifier.play(fired, history.end, count)
         return [_outcome(f) for f in fates], counts
-
-
-def _used_intervals(cfg: dict) -> Dict[str, List[Entry]]:
-    """The time intervals the routes use, by name."""
-    defined = _time_intervals(cfg)
-    out: Dict[str, List[Entry]] = {}
-    for path, mute, active in _interval_users(cfg):
-        for name in mute + active:
-            if name in out:
-                continue
-            if name not in defined:
-                raise RoutingError(f"{path}: time interval '{name}' is not defined in this "
-                                   f"config, or more than once")
-            where, entries = defined[name]
-            if entries is None:
-                raise RoutingError(f"{where}: time interval '{name}' is not valid; `amlint "
-                                   f"check` says why")
-            try:
-                for e in entries:
-                    zone(e.location)
-            except IntervalError as e:
-                raise RoutingError(f"{where}: {e}") from None
-            out[name] = entries
-    return out
 
 
 @dataclass
