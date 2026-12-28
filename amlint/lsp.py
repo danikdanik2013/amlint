@@ -40,6 +40,7 @@ from .explains import EXPLAINS, docs_url
 from .fixes import FIXABLE, fix_edits
 from .formats import FormatError, Loaded, apply_locations, load_input
 from .linter import ERROR, INFO, WARN, _dict_items, _matchers, _scalar, _walk_routes, lint
+from .policies import parse_policies
 from .routing import GROUP_BY_ALL, RouteOpts, Router, RoutingError, probe_label_sets
 from .rules import CONFIG_SOURCE, RulesError, load_rules, project_rule_patterns, rule_files
 from .source import _COMMENT_RE, _DIRECTIVE_RE
@@ -1068,10 +1069,17 @@ class Server:
                           "source": "amlint",
                           "message": f"Can't read the Prometheus rules: {rules_error}. The "
                                      f"checks against them are off."})
+        try:
+            policies = parse_policies(proj)
+        except ConfigError as e:
+            policies = []
+            diags.append({"range": self._line_range(lines, 0), "severity": _SEVERITY[WARN],
+                          "source": "amlint",
+                          "message": f"Can't use your policies: {e}. They are off."})
         findings = lint(loaded.cfg, ignore=set(proj.get("ignore") or []),
                         severity=severity if isinstance(severity, dict) else None,
                         basedir=basedir, rules=alerts, template_files=loaded.templates,
-                        template_texts=self._open_templates())
+                        template_texts=self._open_templates(), policies=policies)
         for f in apply_locations(findings, loaded):
             diags.append({
                 "range": self._line_range(lines, f.line - 1, f.col - 1),

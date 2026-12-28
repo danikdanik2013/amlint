@@ -40,7 +40,7 @@ _DOCS_PAGES = {
         "no-root-route", "invalid-root-route", "undefined-receiver", "groupby-ellipsis",
         "bad-regex", "bad-matcher", "bad-match-label", "unreachable-route",
         "route-match-collision", "shadowed-route", "stripped-brace", "useless-continue",
-        "deep-nesting", "deprecated-match",
+        "deep-nesting", "deprecated-match", "policy",
     ),
     "receivers": (
         "duplicate-receiver", "empty-receiver", "unused-receiver", "template-file-missing",
@@ -73,6 +73,49 @@ def docs_url(code: str) -> str:
 
 
 EXPLAINS = {
+    "policy": {
+        "level": "error",
+        "summary": "The config breaks one of your own rules, from policies: in .amlint.yml.",
+        "why": (
+            "A config can be valid and still not do what your team agreed on, such as "
+            "'critical alerts page somebody'. amlint sends alerts through the routes, the way "
+            "Alertmanager does, and reports each route where one breaks a policy, with an "
+            "alert that shows it. Fix the route, or allow the exception with "
+            "`# amlint: disable=policy` on it."
+        ),
+        "bad": """\
+# .amlint.yml has this policy:
+#   policies:
+#     - name: Critical alerts page somebody
+#       matchers: [severity="critical"]
+#       reach: {integration: pagerduty}
+route:
+  receiver: slack            # critical alerts of other teams stay here
+  routes:
+    - matchers: [severity="critical", team="db"]
+      receiver: pager
+receivers:
+  - name: slack
+    slack_configs:
+      - api_url: 'https://hooks.slack.com/...'
+  - name: pager
+    pagerduty_configs:
+      - routing_key: 'your-key'""",
+        "good": """\
+route:
+  receiver: slack
+  routes:
+    - matchers: [severity="critical"]
+      receiver: pager
+receivers:
+  - name: slack
+    slack_configs:
+      - api_url: 'https://hooks.slack.com/...'
+  - name: pager
+    pagerduty_configs:
+      - routing_key: 'your-key'""",
+    },
+
     "undefined-receiver": {
         "level": "error",
         "summary": "A route references a receiver name that is not defined in receivers:",

@@ -34,6 +34,7 @@ newer syntax or add dependencies casually.
 | `amlint/inhibition.py` | what the inhibit rules of two configs do differently, for `diff` |
 | `amlint/formats.py` | input formats: Secret, ConfigMap, Helm values, Mimir/Cortex, AlertmanagerConfig |
 | `amlint/grafana.py` | Grafana Alerting provisioning files, exports and Alertmanager config, read as a config |
+| `amlint/policies.py` | `policies:` in `.amlint.yml`: a team's own rules, checked with the routing simulation |
 | `amlint/rules.py` | Prometheus alerting rules for `--rules` |
 | `amlint/gotemplate.py`, `amlint/templates.py` | Go template parser (a port of text/template/parse) and the template checks |
 | `amlint/timeintervals.py` | time intervals read and evaluated the way timeinterval.go does |

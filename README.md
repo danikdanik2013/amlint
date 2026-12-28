@@ -119,6 +119,7 @@ assistants can read [llms.txt](https://danikdanik2013.github.io/amlint/llms.txt)
 | Look at the route tree | `amlint tree alertmanager.yml` |
 | Draw the route tree as a Mermaid diagram | `amlint tree alertmanager.yml --format mermaid` |
 | Catch routes for alerts that don't exist | `amlint check alertmanager.yml --rules 'rules/*.yml'` |
+| Make sure every critical alert pages somebody | `amlint check alertmanager.yml` with [`policies:`](https://danikdanik2013.github.io/amlint/usage/#policies) in `.amlint.yml` |
 | Lint what you deploy to Kubernetes | `amlint check alertmanager-secret.yaml` or `kubectl kustomize deploy/ \| amlint check -` |
 | Rewrite deprecated `match:` syntax as `matchers:` | `amlint fix alertmanager.yml` |
 | Learn what a check means and how to fix it | `amlint explain shadowed-route` |
@@ -129,7 +130,7 @@ Full guide: [usage docs](https://danikdanik2013.github.io/amlint/usage/).
 
 ## What it catches
 
-49 checks. 27 of them catch things amtool doesn't, because the config is valid and simply
+50 checks. 28 of them catch things amtool doesn't, because the config is valid and simply
 behaves differently than you expect, or uses syntax Alertmanager has deprecated:
 
 - **Alerts that reach nobody.** A route points at a receiver that has no integration, or a
@@ -152,6 +153,8 @@ behaves differently than you expect, or uses syntax Alertmanager has deprecated:
   vs `HighCPUUsage` silently kills a branch.
 - **Deprecated syntax** such as `match:` and `source_match:`, which `amlint fix` rewrites
   as `matchers:` for you.
+- **Your team's own rules**, once you write them in `.amlint.yml`: critical alerts reach
+  PagerDuty, staging never pages, no `repeat_interval` over 12 hours.
 - **Secrets in plain text**: API keys, tokens and webhook URLs written into the config
   instead of read from a file.
 
@@ -244,6 +247,10 @@ ignore: [empty-receiver]
 strict: true
 severity:
   unused-receiver: error
+policies:                    # your team's own rules
+  - name: Critical alerts page somebody
+    matchers: [severity="critical"]
+    reach: {integration: pagerduty}
 ```
 
 Or silence one spot, with the reason right next to it:

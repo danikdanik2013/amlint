@@ -107,6 +107,19 @@ def _project_settings(args):
     return proj, ignore, only, severity
 
 
+def _policies(proj: dict) -> list:
+    """The team's own rules in the project config. Exits 2 if one can't be used."""
+    if not proj.get("policies"):
+        return []
+    from .policies import parse_policies
+    try:
+        return parse_policies(proj)
+    except ConfigError as e:
+        err_console.print(f"[red]Cannot use the project config:[/red] {escape(str(e))}",
+                          soft_wrap=True)
+        sys.exit(2)
+
+
 def _basedir(path):
     return None if path == "-" or is_url(path) else os.path.dirname(os.path.abspath(path))
 
@@ -424,10 +437,10 @@ def _cmd_check(args):
 
     multi = len(args.files) > 1
     all_findings = []
-    options = _input_options(args, *args.files)
+    options, policies = _input_options(args, *args.files), _policies(proj)
     for path in args.files:
         loaded, findings = _lint_file(path, ignore=ignore, severity=severity, only=only or None,
-                                      rules=rules, **options)
+                                      rules=rules, policies=policies, **options)
         if args.rules:
             _warn_if_rule_file(path, loaded.cfg)
         all_findings.append((path, findings))
@@ -468,10 +481,10 @@ def _format_matchers(node: dict) -> list:
 
 
 def _cmd_tree(args) -> int:
-    _, ignore, _, severity = _project_settings(args)
+    proj, ignore, _, severity = _project_settings(args)
 
     loaded, findings = _lint_file(args.file, ignore=ignore, severity=severity,
-                                  **_input_options(args, args.file))
+                                  policies=_policies(proj), **_input_options(args, args.file))
     route = loaded.cfg.get("route")
     if not isinstance(route, dict):
         err_console.print("[red]No root 'route' defined.[/red]")
@@ -1484,11 +1497,11 @@ def _cmd_diff(args):
         if is_url(args.old) != is_url(args.new):
             _skip_group_by_resets(*(args.new, new) if is_url(args.old) else (args.old, old))
     else:
-        _, ignore, only, severity = _project_settings(args)
-        old, old_findings = _lint_file(args.old, ignore=ignore, severity=severity,
-                                       only=only or None, **options)
-        new, new_findings = _lint_file(args.new, ignore=ignore, severity=severity,
-                                       only=only or None, **options)
+        proj, ignore, only, severity = _project_settings(args)
+        options.update(ignore=ignore, severity=severity, only=only or None,
+                       policies=_policies(proj))
+        old, old_findings = _lint_file(args.old, **options)
+        new, new_findings = _lint_file(args.new, **options)
     old_cfg, new_cfg = old.cfg, new.cfg
     if not old_cfg:
         # An empty old file (e.g. the config is new): nothing to fix, and nothing was routed.

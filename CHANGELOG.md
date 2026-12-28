@@ -47,6 +47,11 @@
   each alert, the timings and the inhibit rules. It shows a reload that failed, or a file that
   somebody edited on the server. The address also works in place of a config in `check`, `route`,
   `tree`, `test` and `replay`, with `--header` and `--http-config` for a login or a tenant.
+- [Policies](https://danikdanik2013.github.io/amlint/usage/#policies): your team's own rules, under
+  `policies:` in `.amlint.yml`. For example, every `severity="critical"` alert reaches a receiver
+  with PagerDuty, staging never does, every alert is grouped by `alertname`, or no
+  `repeat_interval` is over 12 hours. `check`, `diff`, `tree` and the editor report each route
+  that breaks one as the new check `policy`, with an alert that shows it.
 - `amlint why http://alertmanager:9093 alertname=DiskFull` shows
   [why nobody was paged](https://danikdanik2013.github.io/amlint/usage/#why) for an alert that
   fires: a silence and who made it, an inhibition and the alert behind it, a time interval, a
@@ -60,6 +65,9 @@
   or turn a remark such as `description:` into a YAML comment.
 
 ### Fixed
+- `amlint diff` missed routing changes when a matcher asks only whether a label is there, such as
+  `team!=""` or `team=""`. It said "No routing changes" even when the route for `team!=""` got
+  another receiver.
 - `amlint diff` reported a routing change when only the spelling of a duration was new, such as
   `90m` and `1h30m`.
 - A directory, a file you may not read or one that isn't UTF-8 text ended every command with a

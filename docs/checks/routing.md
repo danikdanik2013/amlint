@@ -542,6 +542,52 @@ route:
 
 ---
 
+## policy
+
+**Level:** error · **amtool:** doesn't catch it
+
+**What goes wrong:** The config breaks one of your team's own rules, from `policies:` in
+[`.amlint.yml`](../usage.md#policies). This check does nothing until you write some.
+
+```yaml title=".amlint.yml"
+policies:
+  - name: Critical alerts page somebody
+    matchers: [severity="critical"]
+    reach: {integration: pagerduty}
+```
+
+```yaml title="Bad"
+route:
+  receiver: slack            # critical alerts of other teams stay here
+  routes:
+    - matchers: [severity="critical", team="db"]
+      receiver: pager
+receivers:
+  - name: slack
+    slack_configs:
+      - api_url_file: /etc/alertmanager/slack-url
+        channel: '#alerts'
+  - name: pager
+    pagerduty_configs:
+      - routing_key_file: /etc/alertmanager/pagerduty-key
+```
+
+**What Alertmanager does:** Routes alerts as the config says. It doesn't know what your team
+agreed on.
+
+**How to fix:** Change the route that amlint names, so that the alert in the message passes.
+To allow an exception, put `# amlint: disable=policy` on that line, with the reason.
+
+```yaml title="Fixed"
+route:
+  receiver: slack
+  routes:
+    - matchers: [severity="critical"]
+      receiver: pager
+```
+
+---
+
 ## deprecated-match
 
 **Level:** info · **amtool:** doesn't catch it
