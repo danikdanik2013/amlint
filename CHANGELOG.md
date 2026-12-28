@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-29
+
 ### Added
 - `amlint replay old.yml new.yml --prometheus http://prometheus:9090 --days 30` runs the alerts
   that really fired through both configs and lists the ones that would lose or gain a
@@ -41,7 +43,6 @@
 - `time:` in a case of the `amlint test` file
   [checks the same](https://danikdanik2013.github.io/amlint/usage/#time-in-tests), so you can test
   that only the pager is notified at night.
-
 - `amlint diff http://alertmanager:9093 alertmanager.yml` compares your file with
   [what Alertmanager really runs](https://danikdanik2013.github.io/amlint/usage/#running): who gets
   each alert, the timings and the inhibit rules. It shows a reload that failed, or a file that

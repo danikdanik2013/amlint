@@ -210,7 +210,7 @@ notifications, and reject the same configs. The few known differences are listed
 - uses: actions/checkout@v7
   with:
     fetch-depth: 0
-- uses: danikdanik2013/amlint@v0.8.6
+- uses: danikdanik2013/amlint@v0.9.0
   with:
     config-path: alertmanager.yml
     strict: true
@@ -219,7 +219,7 @@ notifications, and reject the same configs. The few known differences are listed
 
 With `diff-base` the action also posts one PR comment, updated on every push. It shows which
 alerts now reach different receivers and which findings are new or fixed. It needs
-`permissions: pull-requests: write`. From 0.9 it can also
+`permissions: pull-requests: write`. It can also
 [replay the alerts that really fired](https://danikdanik2013.github.io/amlint/github-action/#replay)
 and [fail when an alert loses a receiver](https://danikdanik2013.github.io/amlint/github-action/#fail-on-lost).
 [Action docs →](https://danikdanik2013.github.io/amlint/github-action/)
@@ -237,7 +237,7 @@ and [fail when an alert loses a receiver](https://danikdanik2013.github.io/amlin
 ```yaml
 repos:
   - repo: https://github.com/danikdanik2013/amlint
-    rev: v0.8.6
+    rev: v0.9.0
     hooks:
       - id: amlint        # runs on files ending in alertmanager.yml or alertmanager.yaml
 ```
