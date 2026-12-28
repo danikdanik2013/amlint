@@ -97,8 +97,9 @@ receivers:
 
 **Good to know:**
 
-- amlint knows the keys of Alertmanager 0.35. An older Alertmanager can still refuse a newer key,
-  such as `post_updates_to_thread` in `slack_configs`, and amlint doesn't say so.
+- amlint checks for Alertmanager 0.35. An older one refuses newer keys, such as
+  `post_updates_to_thread` in `slack_configs`. amlint says so if you give it
+  [your version](../usage.md#alertmanager-version).
 - With an Alertmanager newer than 0.35, a new key can be fine. Put
   `# amlint: disable=unknown-key` on it until amlint knows it.
 - Keys of your own, such as `x-defaults:` for YAML anchors, aren't allowed either.
@@ -273,7 +274,7 @@ route:
 
 ## bad-matcher
 
-**Level:** error · **amtool:** also catches it
+**Level:** error (warn for one that UTF-8 strict mode reads differently) · **amtool:** also catches it
 
 **What goes wrong:** An entry under `matchers:` (or `source_matchers:` / `target_matchers:`
 in an inhibition rule) is not a matcher Alertmanager can parse. Common causes:
@@ -304,6 +305,10 @@ both parsers reject.
 between matchers. A quoted label name sends the whole entry to the UTF-8 parser, where
 values are Go strings: quote the value and double each backslash.
 
+If your Alertmanager runs in classic or UTF-8 strict mode, it uses only one of the parsers. Tell
+amlint [the mode](../usage.md#matcher-mode), and the finding says what to write. In strict mode there
+is also a warning about an entry that is read, but not as by default, such as `host=~"\bdb"`.
+
 ```yaml title="Fixed"
 route:
   receiver: default
@@ -324,6 +329,9 @@ route:
 letter or underscore, then letters, digits and underscores (`[a-zA-Z_][a-zA-Z0-9_]*`).
 Inhibition rules' `source_match`, `target_match` and their `_re` forms are checked too.
 Names like `k8s.namespace` only work in `matchers:`, quoted.
+
+In [classic mode](../usage.md#matcher-mode) and before Alertmanager 0.27, the names in `group_by:`,
+`equal:` and the `labels:` of a route must be classic ones too.
 
 ```yaml title="Bad"
 route:

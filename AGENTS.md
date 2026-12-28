@@ -34,7 +34,8 @@ newer syntax or add dependencies casually.
 | `amlint/inhibition.py` | what the inhibit rules of two configs do differently, for `diff` |
 | `amlint/formats.py` | input formats: Secret, ConfigMap, Helm values, Mimir/Cortex, AlertmanagerConfig |
 | `amlint/grafana.py` | Grafana Alerting provisioning files, exports and Alertmanager config, read as a config |
-| `amlint/keys.py` | every key Alertmanager has at each place, and the type of the ones amlint checks |
+| `amlint/keys.py` | every key Alertmanager has at each place, the version it came with, and the type of the ones amlint checks |
+| `amlint/target.py` | the Alertmanager a config is for: `--alertmanager-version` and `--matcher-mode`, read by the checks and the simulation where versions differ |
 | `amlint/values.py` | the checks `bad-value` and `unknown-key`, and the config without what Alertmanager can't read, which everything else works on |
 | `amlint/policies.py` | `policies:` in `.amlint.yml`: a team's own rules, checked with the routing simulation |
 | `amlint/rules.py` | Prometheus alerting rules for `--rules` |

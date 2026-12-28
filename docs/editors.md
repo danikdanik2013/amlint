@@ -198,7 +198,8 @@ template files. The server needs no initialization options.
 ## Configure the checks
 
 The editor reads the same [project config](usage.md#project-config) as the CLI: `ignore`,
-`severity`, `rules` and [`policies`](usage.md#policies) from `.amlint.yml`, `.amlint.yaml` or
+`severity`, `rules`, [`policies`](usage.md#policies),
+[`alertmanager_version`](usage.md#alertmanager-version) and `matcher_mode` from `.amlint.yml`, `.amlint.yaml` or
 `pyproject.toml` in the workspace folder. A file outside any workspace folder uses the config next to it. Edits to
 the project config apply at the next change to the file; VS Code re-lints open files right
 away.

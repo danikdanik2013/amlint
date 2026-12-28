@@ -17,14 +17,16 @@ from .keys import (
     GLOBAL,
     INHIBIT_RULE,
     LABEL,
-    LATEST,
     MATCHER,
     RECEIVER,
     ROUTE,
     TIME,
+    Keys,
     Lenient,
 )
 from .linter import ERROR, Finding, _parse_duration, _scalar
+from .target import LATEST, came_with, current
+from .target import name as version_name
 
 # ${VAR}, $(VAR), {{ .Values.x }}, <duration>: something fills it in before Alertmanager reads it
 _FILLED_IN = re.compile(r"\$\{|\$\(|\{\{|\$__\w+\{|^\$[A-Za-z_]\w*$|^<[^>]*>$")
@@ -167,7 +169,12 @@ class _Reader:
                     if got is not _GONE:
                         new[meant] = got
                 continue
-            got = self.read(item, spec.get(key, spec.get("*")), at, _scalar(key), report)
+            inside = report
+            since = spec.since.get(key) if isinstance(spec, Keys) else None
+            if current().lacks(since) and not self.foreign(at):
+                report(at, f"'{key}' {came_with(since)}.", "unknown-key")
+                inside = _quiet  # what is in it is as new
+            got = self.read(item, spec.get(key, spec.get("*")), at, _scalar(key), inside)
             if got is not item:
                 if new is value:
                     new = copy.copy(value)  # keeps what amlint notes on its own kinds of dict
@@ -175,7 +182,7 @@ class _Reader:
                     del new[key]
                 else:
                     new[key] = got
-        nowhere = f"No Alertmanager up to {LATEST} has"
+        nowhere = f"No Alertmanager up to {version_name(LATEST)} has"
         if len(strange) > _MANY:  # some other file: say it once
             named = ", ".join(key for _, key in strange[:_MANY])
             more = len(strange) - _MANY

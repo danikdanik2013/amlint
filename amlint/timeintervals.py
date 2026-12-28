@@ -14,6 +14,8 @@ import re
 from functools import lru_cache
 from typing import Dict, List, NamedTuple, Optional, Tuple
 
+from .target import current
+
 Range = Tuple[int, int]  # inclusive, except times: [start, end) in minutes of the day
 
 WEEKDAYS = {"sunday": 0, "monday": 1, "tuesday": 2, "wednesday": 3, "thursday": 4,
@@ -45,6 +47,7 @@ class Reader(NamedTuple):
 
 
 ALERTMANAGER = Reader("Alertmanager refuses to load this config", True, False)
+ALERTMANAGER_BEFORE_0_35 = Reader("Alertmanager refuses to load this config", False, True)
 # Grafana's fork of Alertmanager 0.27 (timeinterval.go in grafana/prometheus-alertmanager)
 GRAFANA = Reader("Grafana refuses to load this config", False, True)
 # The Prometheus operator checks an AlertmanagerConfig's intervals itself (validation.go in
@@ -54,7 +57,7 @@ OPERATOR = Reader("The Prometheus operator rejects this AlertmanagerConfig", Fal
 
 class Interval(dict):
     """A time interval of a config, with a `reader` other than Alertmanager."""
-    reader = ALERTMANAGER
+    reader: Reader
 
 
 def read_by(reader: Reader, interval: dict) -> Interval:
@@ -64,7 +67,8 @@ def read_by(reader: Reader, interval: dict) -> Interval:
 
 
 def reader_of(interval: dict) -> Reader:
-    return getattr(interval, "reader", ALERTMANAGER)
+    return getattr(interval, "reader",
+                   ALERTMANAGER_BEFORE_0_35 if current().lacks(35) else ALERTMANAGER)
 
 
 class IntervalError(ValueError):
@@ -157,7 +161,9 @@ def _weekdays(item, reader: Reader) -> Range:
     """Begins after it ends when it wraps around the end of the week (friday:monday)."""
     begin, end = _range(_text(item) or "", _weekday)
     if begin > end and not reader.wrapped_week:
-        raise ValueError("start day cannot be before end day")
+        raise ValueError("start day cannot be before end day" + (
+            "; only Alertmanager 0.35 and later read a range that wraps around the end of the week"
+            if reader is ALERTMANAGER_BEFORE_0_35 else ""))
     return begin, end
 
 

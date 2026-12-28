@@ -75,6 +75,8 @@ Each finding shows:
 | `--rules GLOB` | Also check against your Prometheus alerting rules. Quote the glob; repeat the flag for more ([details](#checking-against-prometheus-rules)) |
 | `--input-format FORMAT` | What the file is: `auto` (default, detected), `alertmanager`, `secret`, `helm`, `mimir` or `alertmanagerconfig` ([details](#kubernetes-helm-and-mimir)) |
 | `--matcher-strategy STRATEGY` | `alertmanagerConfigMatcherStrategy` for `AlertmanagerConfig` resources: `OnNamespace`, `OnNamespaceExceptForAlertmanagerNamespace` or `None`. Default: the one on the Alertmanager resource in the input, else `OnNamespace` |
+| `--alertmanager-version VERSION` | Check for this Alertmanager, such as `0.32` ([details](#alertmanager-version)) |
+| `--matcher-mode MODE` | How your Alertmanager reads matchers: `fallback` (default), `classic` or `utf8-strict` ([details](#matcher-mode)) |
 
 **Good to know**
 
@@ -133,6 +135,7 @@ from. If there is none, it reads `[tool.amlint]` from `pyproject.toml` in that d
       unused-receiver: error    # upgrade info → error
     rules:
       - rules/*.yml             # Prometheus alerting rules, like --rules
+    alertmanager_version: "0.32"
     ```
 
 === "pyproject.toml"
@@ -141,6 +144,7 @@ from. If there is none, it reads `[tool.amlint]` from `pyproject.toml` in that d
     ignore = ["empty-receiver", "unused-receiver"]
     strict = true
     rules = ["rules/*.yml"]
+    alertmanager_version = "0.32"
 
     [tool.amlint.severity]
     empty-receiver = "info"
@@ -155,9 +159,72 @@ from. If there is none, it reads `[tool.amlint]` from `pyproject.toml` in that d
 | `rules` | Globs of [Prometheus rule files](#checking-against-prometheus-rules), relative to the config file's directory. Added to any `--rules` | `check`, `lsp` |
 | `tests` | Maps config files to their [`amlint test`](#test) files (a glob or a list of globs), relative to the config file's directory | `test`, `lsp` |
 | `policies` | [Your team's own rules](#policies) for every config | `check`, `diff`, `tree`, `lsp` |
+| `alertmanager_version` | [The Alertmanager you run](#alertmanager-version) | every command that reads a config |
+| `matcher_mode` | [How it reads matchers](#matcher-mode) | every command that reads a config |
 
 **Good to know:** amlint doesn't look in parent directories or next to the config file. Only
 the first file found is read, so `pyproject.toml` is ignored when `.amlint.yml` exists.
+
+### Check for the Alertmanager you run { #alertmanager-version }
+
+amlint checks a config for Alertmanager 0.35. If yours is older, it can refuse a config that amlint
+finds nothing wrong with. Tell amlint the version:
+
+```bash
+amlint check alertmanager.yml --alertmanager-version 0.28
+```
+
+```
+  ✖  ERROR  [unknown-key]  ·  alertmanager.yml:6:9  ·  receivers[team].pushover_configs[0].monospace
+     'monospace' came with Alertmanager 0.29, and this config is for 0.28. Alertmanager will refuse to load this config.
+```
+
+Better, put it in `.amlint.yml`, so that everybody and the editor check for the same one:
+
+```yaml
+alertmanager_version: "0.28"   # in quotes: YAML reads 0.30 as 0.3
+```
+
+The version decides which of these amlint accepts:
+
+- keys, such as `mattermost_configs`, which came with 0.30
+- template functions, template data and Alertmanager's own templates, such as `now`, which came with
+  0.33
+- weekday ranges that wrap around the end of the week, from 0.35 on, and month numbers outside 1 to
+  12, before 0.35
+- quoted label names in `matchers:`, from 0.27 on
+
+**Good to know**
+
+- amlint knows Alertmanager 0.24 to 0.35. The patch version makes no difference.
+- For the address of [a running Alertmanager](#running), amlint asks it for its version. In `diff` and
+  `replay` the file on the other side is checked for that version too.
+- Who gets an alert is simulated the same way for every version. The one difference is
+  [inhibition before 0.34.1](fidelity.md#known-differences).
+- Both settings are for Alertmanager itself. Grafana's files have rules of their own.
+
+#### Matcher modes { #matcher-mode }
+
+Alertmanager has two matcher parsers. By default it uses the classic one and falls back to the newer
+UTF-8 one. If you start it with `--enable-feature=utf8-strict-mode` or `classic-mode`, it uses only
+one of them, so some matchers mean something else or stop the config from loading. Tell amlint:
+
+```bash
+amlint check alertmanager.yml --matcher-mode utf8-strict
+```
+
+This also shows what to change before you turn strict mode on:
+
+```
+  ✖  ERROR  [bad-matcher]  ·  alertmanager.yml:5:7  ·  route.routes[0]
+     matchers entry 'mount=~"/data\.old"' is not a matcher Alertmanager can parse in UTF-8 strict mode, so it will reject this config. Write mount=~"/data\\.old".
+
+  ⚠  WARN   [bad-matcher]  ·  alertmanager.yml:6:7  ·  route.routes[1]
+     matchers entry 'host=~"\bdb"' has escapes that UTF-8 strict mode reads like a Go string, so it matches something else than by default. Write host=~"\\bdb" to keep what it matches by default.
+```
+
+What amlint suggests to write works in every mode, so you can change the config first and the mode
+later. In `.amlint.yml` the setting is `matcher_mode: utf8-strict`.
 
 ### Write your team's own rules { #policies }
 
@@ -1043,6 +1110,8 @@ amlint replay http://alertmanager:9093 alertmanager.yml --prometheus http://prom
 - Alertmanager leaves `group_by: []` out of what it returns. `diff` skips the ones in your file and says
   so. `route`, `tree` and `replay` show such a route with the `group_by` of its parent.
 - The other end of the comparison can be any [format amlint reads](kubernetes.md), such as Helm values.
+- Your file is read for [the version](#alertmanager-version) of that Alertmanager. If it has a key or
+  a template function that came later, amlint warns about it on stderr.
 - In `replay`, `--header` and `--http-config` are the login for Prometheus. Alertmanager gets it only if
   it is on the same host, as with Mimir. Otherwise save its config to a file first.
 

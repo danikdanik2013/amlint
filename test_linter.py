@@ -1547,7 +1547,7 @@ def test_bad_matcher_in_inhibit_rule():
 def test_bad_matcher_also_caught_by_amtool():
     from amlint.explains import ALSO_CAUGHT_BY_AMTOOL, EXPLAINS
     assert "bad-matcher" in ALSO_CAUGHT_BY_AMTOOL
-    assert EXPLAINS["bad-matcher"]["level"] == "error"
+    assert EXPLAINS["bad-matcher"]["level"].split()[0] == "error"
     assert "stripped-brace" not in ALSO_CAUGHT_BY_AMTOOL
     assert EXPLAINS["stripped-brace"]["level"] == "warn"
 
@@ -6454,6 +6454,7 @@ class _FakeAlertmanager:
         import http.server
         import threading
         self.config, self.prefix, self.needs, self.requests = _RUNNING, "", {}, []
+        self.version = {}
         self.answer = None  # (status, body) instead of the config
         self.alerts, self.silences = [], []
         fake = self
@@ -6462,7 +6463,7 @@ class _FakeAlertmanager:
             def do_GET(self):
                 fake.requests.append((self.path, dict(self.headers)))
                 status, body = 200, json.dumps({"cluster": {}, "config": {
-                    "original": fake.config}, "versionInfo": {}})
+                    "original": fake.config}, "versionInfo": fake.version})
                 if any(self.headers.get(k) != v for k, v in fake.needs.items()):
                     status, body = 401, "who are you?"
                 elif self.path == fake.prefix + "/api/v2/alerts":
@@ -7555,3 +7556,237 @@ def test_a_running_alertmanager_knows_its_keys(running, capsys):
     _, out, err = _main(capsys, "check", running.url, "--format", "json")
     assert "unknown-key" not in out and err == ""
     assert _main(capsys, "route", running.url, "team=db")[2] == ""
+
+
+# ── --alertmanager-version and --matcher-mode ────────────────────────
+
+_FOR_0_35 = """\
+route:
+  receiver: a
+  group_by: [service.name]
+  routes:
+    - {receiver: a, matchers: ['"service.name"="api"'], mute_time_intervals: [t]}
+receivers:
+  - name: a
+    pushover_configs:
+      - {user_key: x, token: x, monospace: true, message: '{{ now }} {{ .RouteLabels.x }}'}
+    mattermost_configs: [{webhook_url_file: /x, title: x}]
+time_intervals:
+  - name: t
+    time_intervals: [{weekdays: ['friday:monday']}]
+"""
+
+
+def _found(capsys, *argv):
+    code, out, err = _main(capsys, "check", *argv, "--format", "json")
+    assert code in (0, 1), err
+    return {f["code"]: (f["line"], f["message"]) for f in json.loads(out)
+            if f["level"] == "error"}
+
+
+def test_alertmanager_version(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "am.yml").write_text(_FOR_0_35)
+    assert _found(capsys, "am.yml") == _found(capsys, "am.yml", "--alertmanager-version",
+                                              "v0.35.1") == {}
+    found = _found(capsys, "am.yml", "--alertmanager-version", "0.32.2")
+    line, message = found.pop("bad-template")
+    assert line == 9 and "can't parse: function \"now\" not defined (it came with Alertmanager " \
+                         "0.33, and this config is for 0.32). " in message
+    assert found == {
+        "bad-time-interval": (13, "Time interval 't': start day cannot be before end day; only "
+                                  "Alertmanager 0.35 and later read a range that wraps around the "
+                                  "end of the week. Alertmanager refuses to load this config.")}
+    found = _found(capsys, "am.yml", "--alertmanager-version", "0.28")
+    assert found["unknown-key"] == (
+        10, f"'mattermost_configs' came with Alertmanager 0.30, and this config is for 0.28. "
+            f"{_REFUSES}")
+    found = _found(capsys, "am.yml", "--alertmanager-version", "0.26")
+    assert found["bad-matcher"][0] == 5 and "need Alertmanager 0.27" in found["bad-matcher"][1]
+    assert found["bad-match-label"] == (
+        3, "group_by has the label name 'service.name'. Alertmanager 0.26 takes only classic label "
+           "names ([a-zA-Z_][a-zA-Z0-9_]*), so it will reject this config.")
+
+
+def test_template_data_of_an_older_alertmanager(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "am.yml").write_text(_FOR_0_35.replace("{{ now }} ", "")
+                                     .replace("title: x", "title: '{{ template \"jira.default."
+                                                          "summary\" . }}'"))
+    assert _found(capsys, "am.yml") == {}
+    found = _found(capsys, "am.yml", "--alertmanager-version", "0.33")
+    assert "which has no field RouteLabels. It came with Alertmanager 0.34, and this config is " \
+           "for 0.33." in found["template-unknown-field"][1]
+    found = _found(capsys, "am.yml", "--alertmanager-version", "0.27")
+    assert "which no template file defines (Alertmanager defines it since 0.28, and this config " \
+           "is for 0.27)" in found["undefined-template"][1]
+
+
+def test_month_numbers_before_0_35(tmp_path, monkeypatch, capsys):
+    """Until 0.35 any number was fine, and one that isn't a month never comes."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "am.yml").write_text(_FOR_0_35.replace("weekdays: ['friday:monday']",
+                                                       "months: ['13']"))
+    assert "bad-time-interval" in _found(capsys, "am.yml")
+    assert "bad-time-interval" not in _found(capsys, "am.yml", "--alertmanager-version", "0.34")
+
+
+_MODES = """\
+route:
+  receiver: a
+  group_by: [service.name]
+  labels: {a.b: x}
+  routes:
+    - {receiver: a, matchers: ['"service.name"="api"']}
+    - {receiver: a, matchers: ['name=disk full', 'code=~[0-9]{3}']}
+    - {receiver: a, matchers: ['host=~"\\bdb"']}
+    - {receiver: a, matchers: ['host=~"db\\.x"']}
+receivers: [{name: a}]
+inhibit_rules: [{source_matchers: [a=b], target_matchers: [c=d], equal: [a.b]}]
+"""
+
+
+def test_matcher_mode(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "am.yml").write_text(_MODES)
+
+    def found(*argv):
+        _, out, _ = _main(capsys, "check", "am.yml", *argv, "--format", "json")
+        return sorted(((f["code"], f["level"], f["line"], f["message"]) for f in json.loads(out)
+                       if f["code"] in ("bad-matcher", "bad-match-label", "stripped-brace")),
+                      key=lambda f: f[2])
+    assert [f[:3] for f in found()] == [("stripped-brace", "warn", 7)] == [
+        f[:3] for f in found("--matcher-mode", "fallback")]
+    strict = found("--matcher-mode", "utf8-strict")
+    assert [f[:3] for f in strict] == [("bad-matcher", "error", 7), ("bad-matcher", "error", 7),
+                                       ("bad-matcher", "warn", 8), ("bad-matcher", "error", 9)]
+    assert "matchers entry 'name=disk full' is not a matcher Alertmanager can parse in UTF-8 " \
+           "strict mode, so it will reject this config. Write name=\"disk full\"." == strict[0][3]
+    assert strict[1][3].endswith('Write code=~"[0-9]{3}".')
+    assert 'Write host=~"\\\\bdb" to keep' in strict[2][3]
+    assert strict[3][3].endswith('Write host=~"db\\\\.x".')
+    classic = found("--matcher-mode", "classic")
+    assert [f[:3] for f in classic] == [
+        ("bad-match-label", "error", 3), ("bad-match-label", "error", 4),
+        ("bad-matcher", "error", 6), ("stripped-brace", "warn", 7),
+        ("bad-match-label", "error", 11)]
+
+
+def test_matcher_mode_decides_who_gets_an_alert(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "am.yml").write_text(
+        "route: {receiver: a, routes: [{receiver: b, matchers: ['x=\"caf\\u00e9\"']}]}\n"
+        "receivers: [{name: a}, {name: b}]\n")
+    for mode, got in (("fallback", "a"), ("classic", "a"), ("utf8-strict", "b")):
+        _, out, _ = _main(capsys, "route", "am.yml", "x=café", "--matcher-mode", mode, "--format",
+                          "json")
+        assert [r["name"] if isinstance(r, dict) else r
+                for r in json.loads(out)["receivers"]] == [got], mode
+
+
+def test_match_label_advice_in_classic_mode(tmp_path, monkeypatch, capsys):
+    """A quoted name in matchers: is no way out there."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "am.yml").write_text(
+        "route: {receiver: a, routes: [{receiver: a, match: {k8s.ns: x}}]}\n"
+        "receivers: [{name: a}]\n")
+    assert "instead" in _found(capsys, "am.yml")["bad-match-label"][1]
+    assert "instead" not in _found(capsys, "am.yml", "--matcher-mode",
+                                   "classic")["bad-match-label"][1]
+
+
+def test_an_empty_label_name_in_route_labels():
+    cfg = yaml.safe_load("route: {receiver: a, labels: {'': x}}\nreceivers: [{name: a}]")
+    assert _errors(cfg) == [("bad-match-label", "route.labels",
+                             "labels has an empty label name, so Alertmanager will reject this "
+                             "config.")]
+
+
+def test_a_secret_file_the_alertmanager_cannot_read_yet(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "am.yml").write_text(
+        "route: {receiver: a}\nreceivers: [{name: a, telegram_configs: [{chat_id: 1, "
+        f"bot_token: '{TELEGRAM_TOKEN}'}}]}}]\n")
+
+    def advice(*argv):
+        _, out, _ = _main(capsys, "check", "am.yml", "--only", "plaintext-secret", *argv,
+                          "--format", "json")
+        return json.loads(out)[0]["message"]
+    assert "set bot_token_file (Alertmanager 0.26 and later) to that path" in advice()
+    assert "Alertmanager 0.26 and later can read it from bot_token_file" in advice(
+        "--alertmanager-version", "0.25")
+
+
+def test_secret_files_and_keys_agree():
+    from amlint.keys import GLOBAL, RECEIVER
+    from amlint.linter import _SECRET_FIELDS
+    for section, fields in _SECRET_FIELDS.items():
+        keys = GLOBAL if section == "global" else RECEIVER[section][0]
+        for file_field, since in fields.values():
+            if file_field:
+                known = keys.since.get(file_field, 0) or (
+                    RECEIVER.since.get(section, 0) if section != "global" else 0)
+                assert since == (f"0.{known}" if known > 25 else None), (section, file_field)
+
+
+@pytest.mark.parametrize("project, said", [
+    ("alertmanager_version: 0.30", "alertmanager_version: 0.3 is older than 0.24, the oldest one "
+                                   "amlint knows. YAML reads 0.30 as 0.3, so put the version in "
+                                   "quotes"),
+    ("alertmanager_version: latest", "'latest' is not an Alertmanager version such as 0.32"),
+    ("matcher_mode: strict", "matcher_mode is 'strict'. It must be fallback, classic or "
+                             "utf8-strict"),
+    ("{alertmanager_version: '0.26', matcher_mode: utf8-strict}",
+     "matcher_mode utf8-strict came with Alertmanager 0.27, and alertmanager_version is 0.26"),
+    ("alertmanager_version: [", "it isn't valid YAML"),
+    ("- a", "it must be a mapping"),
+])
+def test_target_in_the_project_config_must_make_sense(tmp_path, monkeypatch, capsys, project,
+                                                      said):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "am.yml").write_text(_FOR_0_35)
+    (tmp_path / ".amlint.yml").write_text(project)
+    for argv in (["check", "am.yml"], ["route", "am.yml", "a=b"], ["tree", "am.yml"]):
+        code, out, err = _main(capsys, *argv)
+        assert (code, out) == (2, "") and "Cannot use the project config" in err
+        assert said in " ".join(err.split())
+
+
+def test_target_in_the_project_config(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "am.yml").write_text(_FOR_0_35)
+    (tmp_path / ".amlint.yml").write_text("alertmanager_version: 0.32\nmatcher_mode: classic\n")
+    assert {"bad-template", "bad-matcher"} <= set(_found(capsys, "am.yml"))
+    # an option goes before it, and the next command starts afresh
+    assert "bad-template" not in _found(capsys, "am.yml", "--alertmanager-version", "0.35")
+    assert "bad-matcher" not in _found(capsys, "am.yml", "--matcher-mode", "fallback")
+    (tmp_path / ".amlint.yml").unlink()
+    assert _found(capsys, "am.yml") == {}
+
+
+def test_a_version_newer_than_amlint_knows(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "am.yml").write_text(_FOR_0_35)
+    code, _, err = _main(capsys, "check", "am.yml", "--alertmanager-version", "0.99")
+    assert code == 0 and "warning: amlint knows Alertmanager up to 0.35, so it checks the config " \
+                         "for that one, not for 0.99" in " ".join(err.split())
+    code, _, err = _main(capsys, "check", "am.yml", "--alertmanager-version", "0.20")
+    assert code == 2 and "older than 0.24" in " ".join(err.split())
+
+
+def test_diff_takes_the_version_of_the_running_alertmanager(running, tmp_path, capsys):
+    """The new file is for that one, whichever side it's on."""
+    (tmp_path / "new.yml").write_text(_DEPLOYED.replace(
+        "receivers:\n", "receivers:\n  - {name: extra, mattermost_configs: []}\n", 1))
+    running.version = {"version": "0.28.1"}
+    said = "'mattermost_configs' came with Alertmanager 0.30, and this config is for 0.28."
+    for paths in ((running.url, "new.yml"), ("new.yml", running.url)):
+        _, _, err = _main(capsys, "diff", *paths)
+        assert said in " ".join(err.split()), paths
+    _, _, err = _main(capsys, "diff", running.url, "new.yml", "--alertmanager-version", "0.35")
+    assert said not in " ".join(err.split())
+    # a file that is only checked next to it isn't for it
+    code, out, _ = _main(capsys, "check", running.url, "new.yml", "--format", "json")
+    assert "unknown-key" not in out
+    running.version = {"version": "(devel)"}
+    assert said not in _main(capsys, "diff", running.url, "new.yml")[2]

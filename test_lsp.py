@@ -552,6 +552,31 @@ receivers: [{name: default, slack_configs: 5}]
                                           "position": {"line": 2, "character": 4}})
 
 
+def test_target_from_the_project_config(lsp, tmp_path):
+    """The editor reads alertmanager_version and matcher_mode, for findings and for hovers."""
+    text = """\
+route:
+  receiver: a
+  routes:
+    - {receiver: a, matchers: ['x="caf\\u00e9"']}
+receivers: [{name: a, mattermost_configs: []}]
+"""
+    uri = _uri(tmp_path / "alertmanager.yml")
+    client = lsp(root=tmp_path)
+    assert not {"unknown-key", "bad-matcher"} & set(_by_code(client.open(uri, text)))
+    (tmp_path / ".amlint.yml").write_text(
+        "alertmanager_version: '0.28'\nmatcher_mode: utf8-strict\n")
+    client = lsp(root=tmp_path)
+    assert {"unknown-key", "bad-matcher"} <= set(_by_code(client.open(uri, text)))
+    hover = client.request("textDocument/hover", {"textDocument": {"uri": uri},
+                                                  "position": {"line": 3, "character": 8}})
+    assert "café" in json.dumps(hover, ensure_ascii=False)
+    (tmp_path / ".amlint.yml").write_text("matcher_mode: strict\n")
+    client = lsp(root=tmp_path)
+    messages = [d["message"] for d in client.open(uri, text)]
+    assert any("Can't use the project config: matcher_mode is 'strict'" in m for m in messages)
+
+
 # ── Outline ───────────────────────────────────────────────────────────
 
 def _symbols(client, uri):

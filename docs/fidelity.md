@@ -97,16 +97,11 @@ Each of these is deliberate, depends on how Alertmanager was built, or is an Ale
 bug. The tests recognize each one narrowly and count it in their statistics, so none is
 skipped silently.
 
-- **Time intervals and templates before Alertmanager 0.35.** amlint follows 0.35.1, so on an
-  older Alertmanager:
-    - weekday ranges that wrap around the end of the week, such as `friday:monday` (#5579),
-      and template files that call `addDuration` (#5550) stop the config from loading, and
-      amlint doesn't say so
-    - month numbers outside 1 to 12 (#5626) load, and amlint reports `bad-time-interval`
-
-    This also goes for Mimir and Cortex, which build on an Alertmanager release of their own
-    choice. Grafana's fork and the Prometheus operator still refuse wrapped ranges, so
-    amlint reports them in Grafana's files and in AlertmanagerConfig resources.
+- **An older Alertmanager.** amlint follows 0.35.1 unless you give it
+  [your version](usage.md#alertmanager-version). Then keys, template functions, time intervals and
+  label names are checked for that one. The tests compare this with the real `amtool` of each version
+  they run on. For 0.24 to 0.32 it comes from Alertmanager's source code. Mimir and Cortex build on an
+  Alertmanager release of their own choice.
 - **Inhibition before Alertmanager 0.34.1.** Older releases keep one source alert per
   inhibit rule and `equal:` value. If that alert matches both sides of the rule, or has
   resolved, they miss the inhibition, even when another firing alert would inhibit. So the
@@ -121,9 +116,6 @@ skipped silently.
   reports them in routes, receivers, inhibit rules and time intervals
   ([`bad-value`](checks/routing.md#bad-value)), but not for each setting inside a receiver, such as
   a Slack `channel`. Keep `amtool check-config` in CI for these.
-- **Keys of a newer Alertmanager.** amlint knows the keys of 0.35.1
-  ([`unknown-key`](checks/routing.md#unknown-key)), so it doesn't report a key that is too new for
-  the older release you run.
 - **Unknown Unicode class names.** `amlint check` doesn't report a `\p{...}` class Go doesn't
   know, such as `\p{Foo}`, but Alertmanager rejects it ("invalid character class range").
   Which names are valid depends on the Go version Alertmanager was built with: Go 1.25 added
@@ -160,6 +152,8 @@ same way, and `amlint check` reports the cases that are probably not what you me
   name, does the UTF-8 parser read the whole entry, with Go string escapes: there `\t` is a
   tab and `\.` is an error. Bare values are unescaped like quoted ones (`a=x\\y` is `x\y`).
   `amlint check` reports an entry neither parser reads as `bad-matcher`.
+  In [classic and UTF-8 strict mode](usage.md#matcher-mode) only one of them reads it. The tests run
+  in all three modes.
 - **Regex details.** `\b` and `\B` look at ASCII word characters only and ignore `(?i)`, and
   `\B` matches an empty value. `$` outside `(?m)` doesn't match before a final newline. A
   quantifier after an anchor (`^*`, `\b+`) is valid in Go; `[\b]` is not.

@@ -230,7 +230,8 @@ time_intervals:
 
 **Weekday ranges can wrap around.** `weekdays: ['friday:monday']` is Friday to Monday in
 Alertmanager 0.35 and later, and amlint accepts it. Older ones refuse to load it with `start
-day cannot be before end day`, and amlint doesn't warn you. If you run one, or a Mimir or
+day cannot be before end day`. amlint reports it if you give it
+[your version](../usage.md#alertmanager-version). If you run an older one, or a Mimir or
 Cortex built on one, write `['friday:saturday', 'sunday:monday']`. Grafana and the
 Prometheus operator (in an AlertmanagerConfig resource) refuse it too, and there amlint
 reports it.

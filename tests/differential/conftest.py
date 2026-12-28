@@ -67,6 +67,17 @@ def amtool():
     return Amtool(_binary("amtool"))
 
 
+@pytest.fixture(autouse=True)
+def _default_mode(request):
+    """Every test starts in the default mode, with amlint checking for the newest version."""
+    from amlint import target
+
+    if "amtool" in request.fixturenames:
+        request.getfixturevalue("amtool").mode = "fallback"
+    with target.scope():
+        yield
+
+
 @pytest.fixture(scope="session")
 def alertmanager_binary():
     return _binary("alertmanager")

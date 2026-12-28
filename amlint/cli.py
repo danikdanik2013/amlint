@@ -36,7 +36,7 @@ from rich.table import Table
 from rich.text import Text
 from rich.tree import Tree
 
-from . import mermaid
+from . import mermaid, target
 from .config import ConfigError, load_project_config, tests_for_config
 from .formats import FORMATS, MATCHER_STRATEGIES, FormatError, apply_locations, load_input
 from .goyaml import AlertmanagerLoader
@@ -105,6 +105,29 @@ def _project_settings(args):
     _warn_unknown_codes(only, "--only")
     _warn_unknown_codes(severity, "severity config")
     return proj, ignore, only, severity
+
+
+def _aim(args) -> None:
+    """Set the Alertmanager the configs are for, from the options and the project config. Exits 2
+    if that makes no sense."""
+    try:
+        try:
+            proj = load_project_config()
+        except yaml.YAMLError:
+            raise ConfigError("it isn't valid YAML") from None
+        if not isinstance(proj, dict):
+            raise ConfigError("it must be a mapping such as 'strict: true'")
+        aim = target.of_project(proj, args.alertmanager_version, args.matcher_mode)
+    except ConfigError as e:
+        err_console.print(f"[red]Cannot use the project config:[/red] {escape(str(e))}",
+                          soft_wrap=True)
+        sys.exit(2)
+    target.use(aim)
+    if aim.version > target.LATEST:
+        latest = target.name(target.LATEST)
+        err_console.print(f"[yellow]warning:[/yellow] amlint knows Alertmanager up to {latest}, so "
+                          f"it checks the config for that one, not for {target.name(aim.version)}",
+                          soft_wrap=True)
 
 
 def _policies(proj: dict) -> list:
@@ -209,11 +232,21 @@ def _load_config(path, input_format=None, matcher_strategy=None, login=None, lin
                               f"{escape(f.msg)}", soft_wrap=True)
         return loaded
     from . import live
-    content = _ask("the running config", live.fetch, path, login)
-    loaded = _load_input(path, content, "alertmanager")
+    running = _ask("the running config", live.fetch, path, login)
+    target.use_running(running.version)
+    loaded = _load_input(path, running.config, "alertmanager")
     live.restore_empty_regexes(loaded.cfg)
     loaded.unreadable = []  # it has loaded this config: a newer one may have keys of its own
     return loaded
+
+
+def _both(load, old, new) -> tuple:
+    """load(old) and load(new). A running Alertmanager goes first, as a file that is compared with
+    it is read for its version."""
+    if is_url(new) and not is_url(old):
+        second = load(new)
+        return load(old), second
+    return load(old), load(new)
 
 
 def _ask(what: str, request, url, login):
@@ -446,8 +479,10 @@ def _cmd_check(args):
     all_findings = []
     options, policies = _input_options(args, *args.files), _policies(proj)
     for path in args.files:
-        loaded, findings = _lint_file(path, ignore=ignore, severity=severity, only=only or None,
-                                      rules=rules, policies=policies, **options)
+        with target.scope():  # a running Alertmanager's version is only for its own config
+            loaded, findings = _lint_file(path, ignore=ignore, severity=severity,
+                                          only=only or None, rules=rules, policies=policies,
+                                          **options)
         if args.rules:
             _warn_if_rule_file(path, loaded)
         all_findings.append((path, findings))
@@ -1499,7 +1534,7 @@ def _cmd_diff(args):
         return 2
     options = _input_options(args, args.old, args.new)
     if running:
-        old, new = (_load_config(path, **options) for path in (args.old, args.new))
+        old, new = _both(lambda path: _load_config(path, **options), args.old, args.new)
         old_findings, new_findings = [], []
         if is_url(args.old) != is_url(args.new):
             _skip_group_by_resets(*(args.new, new) if is_url(args.old) else (args.old, old))
@@ -1867,8 +1902,9 @@ def _cmd_replay(args) -> int:
 
     old = new = None
     if args.old:
-        old, new = (_load_config(path, args.input_format, args.matcher_strategy,
-                                 _replay_login(args, path)) for path in (args.old, args.new))
+        old, new = _both(lambda path: _load_config(
+            path, args.input_format, args.matcher_strategy, _replay_login(args, path)),
+            args.old, args.new)
         # as in diff, an empty old file means nothing was routed before
         old_side = _replay_side(old.cfg or {"route": {}}, "old", args.old)
         new_side = _replay_side(new.cfg, "new", args.new)
@@ -2025,6 +2061,13 @@ def _header(value: str):
         raise argparse.ArgumentTypeError(str(e)) from None  # which doesn't show the value
 
 
+def _alertmanager_version(text: str) -> tuple:
+    try:
+        return target.parse_version(text)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(
         prog="amlint",
@@ -2037,13 +2080,27 @@ def main(argv=None):
     inputs.add_argument(
         "--input-format", choices=("auto",) + FORMATS, default="auto", dest="input_format",
         help="what the config file is: a plain alertmanager.yml, a Kubernetes Secret or "
-             "ConfigMap, kube-prometheus-stack Helm values, a Mimir/Cortex config, or "
+             "ConfigMap, the values of a Helm chart, a Mimir/Cortex config, or "
              "prometheus-operator AlertmanagerConfig resources (default: auto, detected)",
     )
     inputs.add_argument(
         "--matcher-strategy", choices=MATCHER_STRATEGIES, dest="matcher_strategy",
         help="alertmanagerConfigMatcherStrategy for AlertmanagerConfig resources (default: "
              "the Alertmanager resource's in the input, else OnNamespace)",
+    )
+
+    aim = argparse.ArgumentParser(add_help=False)
+    aim.add_argument(
+        "--alertmanager-version", type=_alertmanager_version, metavar="VERSION",
+        help="the Alertmanager the config is for, such as 0.32 (default: alertmanager_version in "
+             ".amlint.yml, else the version of the running Alertmanager in the command, else "
+             f"{target.name(target.LATEST)})",
+    )
+    aim.add_argument(
+        "--matcher-mode", choices=target.MODES, dest="matcher_mode",
+        help="how it reads matchers: classic or utf8-strict if it runs with "
+             "--enable-feature=classic-mode or utf8-strict-mode (default: matcher_mode in "
+             ".amlint.yml, else fallback, as Alertmanager does)",
     )
 
     server = argparse.ArgumentParser(add_help=False)
@@ -2054,7 +2111,8 @@ def main(argv=None):
                         help="log in to that Alertmanager as this file says: the HTTP client "
                              "config amtool reads with --http.config.file")
 
-    pc = sub.add_parser("check", parents=[inputs, server], help="validate one or more config files")
+    pc = sub.add_parser("check", parents=[inputs, aim, server],
+                        help="validate one or more config files")
     pc.add_argument("files", nargs="+", metavar="file",
                     help="path(s) to alertmanager.yml, - for stdin, or the address of a running "
                          "Alertmanager, such as http://alertmanager:9093")
@@ -2072,7 +2130,7 @@ def main(argv=None):
                     help="Prometheus rule files (or PrometheusRule manifests) to check routes "
                          "and inhibit rules against; quote the glob, repeat the flag for more")
 
-    pd = sub.add_parser("diff", parents=[inputs, server],
+    pd = sub.add_parser("diff", parents=[inputs, aim, server],
                         help="show findings that changed between two configs")
     pd.add_argument("old", help="baseline config, or the address of the Alertmanager that runs it")
     pd.add_argument("new", help="updated config, or such an address")
@@ -2087,7 +2145,7 @@ def main(argv=None):
     pd.add_argument("--fail-on-lost", action="store_true", dest="fail_on_lost",
                     help="exit 1 also if an alert is no longer routed to one of its receivers")
 
-    prp = sub.add_parser("replay", parents=[inputs],
+    prp = sub.add_parser("replay", parents=[inputs, aim],
                          help="show which alerts that really fired would reach other receivers",
                          description="Runs the alerts that fired, from Prometheus or a file, "
                                      "through two configs, and shows the ones that lose or gain "
@@ -2119,7 +2177,7 @@ def main(argv=None):
     prp.add_argument("--exit-zero", action="store_true", dest="exit_zero",
                      help="exit 0 even if an alert loses a receiver")
 
-    pt = sub.add_parser("tree", parents=[inputs, server],
+    pt = sub.add_parser("tree", parents=[inputs, aim, server],
                         help="print route tree with matchers, receivers, and issues")
     pt.add_argument("file", help="path to alertmanager.yml, - for stdin, or the address of a "
                                  "running Alertmanager")
@@ -2128,7 +2186,7 @@ def main(argv=None):
     pt.add_argument("--format", choices=["text", "mermaid"], default="text",
                     help="mermaid prints a Mermaid flowchart, which GitHub renders in Markdown")
 
-    pr = sub.add_parser("route", parents=[inputs, server],
+    pr = sub.add_parser("route", parents=[inputs, aim, server],
                         help="show which route(s) and receiver(s) a label set reaches")
     pr.add_argument("config", help="path to alertmanager.yml, - for stdin, or the address of a "
                                    "running Alertmanager")
@@ -2144,7 +2202,7 @@ def main(argv=None):
                          "follows, 'sunday 03:00' for the next one, or now")
     pr.add_argument("--format", choices=["text", "json"], default="text")
 
-    pw = sub.add_parser("why", parents=[server],
+    pw = sub.add_parser("why", parents=[aim, server],
                         help="show what holds a firing alert back in a running Alertmanager",
                         description="Finds an alert that fires in a running Alertmanager, and "
                                     "shows its route and what keeps it from each receiver: a "
@@ -2157,7 +2215,7 @@ def main(argv=None):
                     help="also show why the alert isn't routed to this receiver")
     pw.add_argument("--format", choices=["text", "json"], default="text")
 
-    ptst = sub.add_parser("test", parents=[inputs, server],
+    ptst = sub.add_parser("test", parents=[inputs, aim, server],
                           help="run routing unit tests against a config")
     ptst.add_argument("config", help="path to alertmanager.yml, or the address of a running "
                                      "Alertmanager")
@@ -2169,7 +2227,7 @@ def main(argv=None):
     ptst.add_argument("--fail-under", type=_percentage, metavar="N", dest="fail_under",
                       help="exit 1 if route coverage is below N%% (implies --coverage)")
 
-    pf = sub.add_parser("fix", parents=[inputs],
+    pf = sub.add_parser("fix", parents=[inputs, aim],
                         help="rewrite deprecated syntax (match:, source_match:, ...) in place")
     pf.add_argument("files", nargs="+", metavar="file",
                     help="path(s) to alertmanager.yml or Helm values, or - for stdin")
@@ -2195,6 +2253,13 @@ def main(argv=None):
         argcomplete.autocomplete(p)
 
     args = p.parse_args(argv)
+    with target.scope():
+        if hasattr(args, "matcher_mode"):
+            _aim(args)
+        return _run(args)
+
+
+def _run(args):
     if args.cmd == "check":
         return _cmd_check(args)
     if args.cmd == "diff":

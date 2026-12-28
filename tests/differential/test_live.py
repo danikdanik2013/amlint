@@ -8,7 +8,7 @@ import json
 import urllib.error
 
 from conftest import EXAMPLES, PHASES, SEED
-from harness import Alertmanager, dump, write_config
+from harness import Alertmanager, binary_version, dump, write_config
 from hypothesis import event, given, seed, settings
 from hypothesis import strategies as st
 from strategies import (
@@ -54,6 +54,7 @@ def amlint(*argv: str) -> str:
 
 def test_running_config_reads_like_its_file(alertmanager_binary, workdir):
     path = write_config({"route": {"receiver": "a"}, "receivers": [{"name": "a"}]}, workdir)
+    version = binary_version(alertmanager_binary)
     with Alertmanager(alertmanager_binary, path) as am:
 
         @seed(SEED)
@@ -67,7 +68,8 @@ def test_running_config_reads_like_its_file(alertmanager_binary, workdir):
                 event("rejected by Alertmanager")
                 return
 
-            findings = json.loads(amlint("check", am.url, path, "--format", "json"))
+            findings = json.loads(amlint("check", am.url, path, "--format", "json",
+                                         "--alertmanager-version", version))
             of = {file: {(f["code"], f["where"]) for f in findings if f["file"] == file}
                   for file in (am.url, path)}
             only_running = sorted(of[am.url] - of[path])

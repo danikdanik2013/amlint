@@ -22,6 +22,8 @@ from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 import yaml
 
+from amlint import target
+
 Labels = Mapping[str, str]
 
 
@@ -121,22 +123,34 @@ class Amtool:
     def __init__(self, path: str) -> None:
         self.path = path
         self.version = binary_version(path)
+        self.mode = "fallback"  # how it reads matchers
         self._pool = ThreadPoolExecutor(max_workers=max(4, (os.cpu_count() or 2) * 2))
+
+    def aim(self, mode: str = "fallback") -> None:
+        """Read matchers in this mode from now on, and have amlint do so too, for this version."""
+        self.mode = mode
+        target.use(target.Target(version_tuple(self.version)[:2] or target.LATEST, mode))
+
+    def _flags(self) -> List[str]:
+        return [] if self.mode == "fallback" else [f"--enable-feature={self.mode}-mode"]
 
     def check_config(self, config_path: str) -> Tuple[bool, str]:
         """(accepted, output) of `amtool check-config`."""
-        proc = _run([self.path, "check-config", config_path])
-        return proc.returncode == 0, (proc.stdout + proc.stderr).strip()
+        proc = _run([self.path, *self._flags(), "check-config", config_path])
+        # it logs the mode, and matchers it reads differently than before, into its output
+        output = re.sub(r"time=\S+ level=.*\n?", "", proc.stdout + proc.stderr)
+        return proc.returncode == 0, output.strip()
 
     def check_configs(self, config_paths: Sequence[str]) -> List[str]:
         """The output of one `amtool check-config` for each of these files."""
-        proc = _run([self.path, "check-config", *config_paths])
+        proc = _run([self.path, *self._flags(), "check-config", *config_paths])
         outputs = re.split(r"^Checking '.*?'  ", proc.stdout, flags=re.M)[1:]
         assert len(outputs) == len(config_paths), proc.stdout + proc.stderr
         return outputs
 
     def routes_test_args(self, config_path: str, labels: Labels) -> List[str]:
-        return [self.path, "config", "routes", "test", f"--config.file={config_path}",
+        return [self.path, *self._flags(), "config", "routes", "test",
+                f"--config.file={config_path}",
                 *(f"{k}={quote(v)}" for k, v in sorted(labels.items()))]
 
     def receivers(self, config_path: str, labels: Labels) -> List[str]:
