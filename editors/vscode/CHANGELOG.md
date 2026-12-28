@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.1.4]
+
+- The description covers what the extension can do today: the Slack message on hover, go to
+  definition and rename, completion, test coverage above each route, and Grafana files.
+- Hover an entry of `slack_configs` to see the message it sends. This comes from amlint
+  itself (`amlint lsp`), so it needs amlint 0.9.0 or newer; the extension's code doesn't
+  change.
+
 ## [0.1.3]
 
 - Finds amlint that isn't on VS Code's `PATH`. VS Code started from the Dock or a desktop

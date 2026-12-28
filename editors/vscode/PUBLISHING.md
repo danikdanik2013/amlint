@@ -68,8 +68,8 @@ stored token. These are the steps for a maintainer.
 ## Why the workflows are started by hand
 
 A new amlint release doesn't need a new extension release: the extension runs whatever
-amlint is installed. Publish the extension only when its own code changes. VS Code then
-updates it for everyone on its own.
+amlint is installed. Publish the extension only when its own code or its page (`README.md`)
+changes. VS Code then updates it for everyone on its own.
 
 Don't trigger publishing with a tag that starts with `v`: `publish.yml` publishes amlint to
 PyPI on every `v*` tag.

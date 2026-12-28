@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+- VS Code extension 0.1.4: its page describes what the editor can do with amlint 0.9, such as the
+  Slack message on hover. The extension's code is the same.
+
 ## [0.9.0] - 2026-12-29
 
 ### Added
