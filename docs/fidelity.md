@@ -117,6 +117,11 @@ skipped silently.
   negated POSIX classes (`[[:^alpha:]]`) the way Go does. For these, `amlint route` and
   `amlint test` exit 2 and point you to `amtool config routes test`. `amlint check` still
   accepts them as valid regexes.
+- **Keys and receiver settings amlint doesn't check.** Alertmanager refuses a key it doesn't know,
+  such as `reciever:`, and a value of the wrong type anywhere. amlint reports wrong types in routes,
+  receivers, inhibit rules and time intervals ([`bad-value`](checks/routing.md#bad-value)), but not
+  unknown keys, nor the type of each setting inside a receiver. Keep `amtool check-config` in CI for
+  these.
 - **Unknown Unicode class names.** `amlint check` doesn't report a `\p{...}` class Go doesn't
   know, such as `\p{Foo}`, but Alertmanager rejects it ("invalid character class range").
   Which names are valid depends on the Go version Alertmanager was built with: Go 1.25 added

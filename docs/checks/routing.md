@@ -14,6 +14,48 @@ To see where a given alert ends up, run
 
 ---
 
+## bad-value
+
+**Level:** error · **amtool:** also catches it
+
+**What goes wrong:** A value has a type Alertmanager can't read there: a list where one name
+goes, text where a list goes, a time without a unit.
+
+```yaml title="Bad"
+route:
+  receiver: [default]        # a list; one name goes here
+  group_by: alertname        # a name; a list goes here
+  group_wait: 30             # 30 what?
+receivers:
+  - name: default
+    webhook_configs:
+      - url: http://alerts.example.com/hook
+```
+
+**What Alertmanager does:** Refuses to load the config, with an error such as
+`cannot unmarshal !!seq into string` or `not a valid duration string: "30"`.
+
+**How to fix:** Write what the message asks for. When amlint can tell what you meant, it says
+so: `Write group_by: [alertname].`
+
+```yaml title="Fixed"
+route:
+  receiver: default
+  group_by: [alertname]
+  group_wait: 30s
+receivers:
+  - name: default
+    webhook_configs:
+      - url: http://alerts.example.com/hook
+```
+
+**Good to know:** amlint checks routes, receivers, inhibit rules, time intervals, `templates:`
+and `global.resolve_timeout`. It doesn't check the type of every setting inside a receiver, such
+as a Slack `channel`. Values like `${WAIT}` or `{{ .wait }}`, which something fills in later, are
+left alone.
+
+---
+
 ## no-root-route
 
 **Level:** error · **amtool:** also catches it

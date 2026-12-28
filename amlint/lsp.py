@@ -1079,7 +1079,8 @@ class Server:
         findings = lint(loaded.cfg, ignore=set(proj.get("ignore") or []),
                         severity=severity if isinstance(severity, dict) else None,
                         basedir=basedir, rules=alerts, template_files=loaded.templates,
-                        template_texts=self._open_templates(), policies=policies)
+                        template_texts=self._open_templates(), policies=policies,
+                        unreadable=loaded.unreadable)
         for f in apply_locations(findings, loaded):
             diags.append({
                 "range": self._line_range(lines, f.line - 1, f.col - 1),

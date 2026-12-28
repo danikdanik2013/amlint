@@ -5,12 +5,13 @@ import re
 
 import pytest
 from conftest import EXAMPLES, PHASES, SEED
-from harness import amlint_config, dump, version_tuple, write_config
+from harness import dump, version_tuple, write_config
 from hypothesis import event, given, seed, settings
 from reduce import reduce
 from strategies import WRAPPED_WEEKDAYS, validation_configs
 
 from amlint.explains import ALSO_CAUGHT_BY_AMTOOL
+from amlint.formats import load_input
 from amlint.linter import ERROR, lint
 
 # A known gap (docs/fidelity.md): amlint doesn't check Unicode class names in \p{...}.
@@ -40,7 +41,9 @@ def outcome(amtool, workdir: str, cfg: dict, name: str = "validation.yml"):
     accepted, output = amtool.check_config(path)
     # "Checking '<path>'  FAILED: <why>" -> "<why>"
     why = re.sub(r"(?s)^Checking '[^']*'\s*", "", output).split("\n")[0]
-    errors = [f for f in lint(amlint_config(path))
+    with open(path, encoding="utf-8") as f:
+        loaded = load_input(f.read())
+    errors = [f for f in lint(loaded.cfg, unreadable=loaded.unreadable)
               if f.level == ERROR and f.code in ALSO_CAUGHT_BY_AMTOOL]
     return accepted, why, errors
 
@@ -94,3 +97,53 @@ def test_time_intervals_changed_in_0_35(amtool, workdir, field, value, valid):
         assert accepted == valid, why
     else:
         assert accepted != valid and older_time_intervals(amtool.version, accepted, why, errors)
+
+
+VALUES = {"text": "a", "number": 5, "bool": True, "null": None, "list": ["a"], "empty-list": [],
+          "mapping": {"a": "b"}, "empty-mapping": {}}
+# where amlint knows what Alertmanager reads (amlint/values.py)
+PLACES = [
+    "global", "global.resolve_timeout", "templates", "templates.0", "route.receiver",
+    "route.group_by", "route.group_by.0", "route.group_wait", "route.routes", "route.routes.0",
+    "route.routes.0.receiver", "route.routes.0.matchers", "route.routes.0.matchers.0",
+    "route.routes.0.mute_time_intervals", "route.routes.0.mute_time_intervals.0",
+    "route.routes.0.continue", "route.routes.1.match", "route.routes.1.match.a",
+    "route.routes.1.match_re", "route.routes.1.match_re.b", "receivers", "receivers.0",
+    "receivers.0.name", "receivers.0.webhook_configs", "receivers.0.webhook_configs.0",
+    "receivers.0.webhook_configs.0.send_resolved", "inhibit_rules", "inhibit_rules.0",
+    "inhibit_rules.0.equal", "inhibit_rules.0.equal.0", "inhibit_rules.0.source_matchers",
+    "inhibit_rules.0.source_match", "inhibit_rules.0.source_match.c",
+    "inhibit_rules.0.target_match_re", "time_intervals", "time_intervals.0",
+    "time_intervals.0.name", "time_intervals.0.time_intervals",
+]
+
+
+@pytest.mark.parametrize("place", PLACES)
+def test_value_of_any_type(amtool, workdir, place):
+    """amlint names a value of the wrong type exactly when Alertmanager can't read it."""
+    for kind, value in VALUES.items():
+        cfg = {
+            "global": {"resolve_timeout": "5m"},
+            "templates": ["*.none"],
+            "route": {"receiver": "a", "group_by": ["x"], "group_wait": "30s", "routes": [
+                {"receiver": "a", "matchers": ['a="1"'], "mute_time_intervals": ["t"],
+                 "continue": False},
+                {"receiver": "a", "match": {"a": "2"}, "match_re": {"b": "2"}}]},
+            "receivers": [{"name": "a", "webhook_configs": [
+                {"url": "http://x", "send_resolved": True}]}],
+            "inhibit_rules": [{
+                "source_matchers": ['a="1"'], "target_matchers": ['a="2"'], "equal": ["x"],
+                "source_match": {"c": "1"}, "target_match_re": {"d": "1"}}],
+            "time_intervals": [{"name": "t", "time_intervals": [{"weekdays": ["monday"]}]}],
+        }
+        node, keys = cfg, [int(k) if k.isdigit() else k for k in place.split(".")]
+        for key in keys[:-1]:
+            node = node[key]
+        node[keys[-1]] = value
+        if isinstance(value, dict) and value and place in (
+                "global", "route.routes.0", "receivers.0", "receivers.0.webhook_configs.0",
+                "inhibit_rules.0", "time_intervals.0"):
+            continue  # a mapping with a key that Alertmanager doesn't know
+        accepted, why, errors = outcome(amtool, workdir, cfg, "value.yml")
+        found = [f"{f.code} at {f.where}: {f.msg}" for f in errors]
+        assert accepted == (not errors), f"{place}: {kind}\namtool: {why}\namlint: {found}"

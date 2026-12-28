@@ -10,6 +10,7 @@
 # syntactically/structurally valid, load fine, and Alertmanager runs without complaint —
 # they just don't do what you meant.
 ALSO_CAUGHT_BY_AMTOOL = {
+    "bad-value",
     "undefined-receiver",
     "undefined-time-interval",
     "bad-regex",
@@ -37,8 +38,8 @@ ALSO_CAUGHT_BY_AMTOOL = {
 # The docs page (docs/checks/<page>.md) with a section for each check, headed by its code.
 _DOCS_PAGES = {
     "routing": (
-        "no-root-route", "invalid-root-route", "undefined-receiver", "groupby-ellipsis",
-        "bad-regex", "bad-matcher", "bad-match-label", "unreachable-route",
+        "bad-value", "no-root-route", "invalid-root-route", "undefined-receiver",
+        "groupby-ellipsis", "bad-regex", "bad-matcher", "bad-match-label", "unreachable-route",
         "route-match-collision", "shadowed-route", "stripped-brace", "useless-continue",
         "deep-nesting", "deprecated-match", "policy",
     ),
@@ -73,6 +74,36 @@ def docs_url(code: str) -> str:
 
 
 EXPLAINS = {
+    "bad-value": {
+        "level": "error",
+        "summary": "A value has a type Alertmanager can't read there.",
+        "why": (
+            "Alertmanager reads each setting as one type: a receiver is a single name, "
+            "group_by is a list, group_wait is a duration with a unit. With anything else "
+            "it refuses to load the config, so a reload keeps the old one and a restart "
+            "leaves you without an Alertmanager. The other checks go on with what you most "
+            "likely meant."
+        ),
+        "bad": """\
+route:
+  receiver: [default]        # a list; one name goes here
+  group_by: alertname        # a name; a list goes here
+  group_wait: 30             # 30 what?
+receivers:
+  - name: default
+    webhook_configs:
+      - url: 'http://example.org/hook'""",
+        "good": """\
+route:
+  receiver: default
+  group_by: [alertname]
+  group_wait: 30s
+receivers:
+  - name: default
+    webhook_configs:
+      - url: 'http://example.org/hook'""",
+    },
+
     "policy": {
         "level": "error",
         "summary": "The config breaks one of your own rules, from policies: in .amlint.yml.",

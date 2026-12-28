@@ -198,11 +198,16 @@ def _load_input(path, content, input_format=None, matcher_strategy=None):
     return loaded
 
 
-def _load_config(path, input_format=None, matcher_strategy=None, login=None):
+def _load_config(path, input_format=None, matcher_strategy=None, login=None, linted=False):
     """The config at `path`: a file, "-" for stdin, or the address of a running Alertmanager,
-    which gets the `login`. Exits 2 if it can't be read."""
+    which gets the `login`. Exits 2 if it can't be read. Warns about values Alertmanager can't
+    read, unless the config is `linted` next."""
     if not is_url(path):
-        return _load_input(path, _read(path), input_format, matcher_strategy)
+        loaded = _load_input(path, _read(path), input_format, matcher_strategy)
+        for f in () if linted else apply_locations(loaded.unreadable, loaded):
+            err_console.print(f"[yellow]warning:[/yellow] {escape(_display(path))}:{f.line}: "
+                              f"{escape(f.msg)}", soft_wrap=True)
+        return loaded
     from . import live
     content = _ask("the running config", live.fetch, path, login)
     loaded = _load_input(path, content, "alertmanager")
@@ -239,11 +244,12 @@ def _input_options(args, *paths) -> dict:
 def _lint_file(path, input_format=None, matcher_strategy=None, login=None, **kwargs):
     """Load and lint one file. Findings get their line/col, and the ones disabled by
     `# amlint:` comments in the file are dropped. Returns (loaded, findings)."""
-    loaded = _load_config(path, input_format, matcher_strategy, login)
+    loaded = _load_config(path, input_format, matcher_strategy, login, linted=True)
     # template files that ship inside the input replace the files next to it on disk
     basedir = _basedir(path) if loaded.templates is None else None
     findings = apply_locations(
-        lint(loaded.cfg, basedir=basedir, template_files=loaded.templates, **kwargs), loaded,
+        lint(loaded.cfg, basedir=basedir, template_files=loaded.templates,
+             unreadable=loaded.unreadable, **kwargs), loaded,
     )
     where = escape(_display(path))
     for line, codes in loaded.comments:

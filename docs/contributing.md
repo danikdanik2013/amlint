@@ -160,7 +160,8 @@ AMLINT_DIFF_SEED=7 AMLINT_DIFF_EXAMPLES=2000 scripts/differential.sh -x   # expl
 **In CI**, `.github/workflows/differential.yml` runs them against the last two minor
 Alertmanager releases and the newest, on pull requests and pushes to `main` that touch
 `amlint/routing.py`, `linter.py`, `goyaml.py`, `formats.py`, `explains.py`,
-`timeintervals.py`, `notifications.py`, `replay.py`, `live.py`, `why.py` or the differential tests.
+`timeintervals.py`, `notifications.py`, `replay.py`, `live.py`, `why.py`, `values.py` or the
+differential tests.
 It also runs weekly with a fresh seed and more examples, and you can start it by hand with a seed of
 your choice.
 

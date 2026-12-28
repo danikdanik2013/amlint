@@ -536,6 +536,22 @@ receivers: [{name: default}]
     assert warning["severity"] == 2 and "repeat_interval: needs min: or max:" in warning["message"]
 
 
+def test_values_of_the_wrong_type_in_the_editor(lsp, tmp_path):
+    uri = _uri(tmp_path / "alertmanager.yml")
+    client = lsp(root=tmp_path)
+    diags = _by_code(client.open(uri, """\
+global: [1]
+route:
+  receiver: [default]
+  routes: {receiver: default, matchers: 5}
+receivers: [{name: default, slack_configs: 5}]
+"""))
+    assert diags["bad-value"]["codeDescription"]["href"].endswith("/routing/#bad-value")
+    assert _symbols(client, uri)
+    client.request("textDocument/hover", {"textDocument": {"uri": uri},
+                                          "position": {"line": 2, "character": 4}})
+
+
 # ── Outline ───────────────────────────────────────────────────────────
 
 def _symbols(client, uri):

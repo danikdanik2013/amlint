@@ -47,6 +47,10 @@
   each alert, the timings and the inhibit rules. It shows a reload that failed, or a file that
   somebody edited on the server. The address also works in place of a config in `check`, `route`,
   `tree`, `test` and `replay`, with `--header` and `--http-config` for a login or a tenant.
+- The check [`bad-value`](https://danikdanik2013.github.io/amlint/checks/routing/#bad-value) reports
+  values that Alertmanager can't read, and says what to write instead: `group_by: alertname`, which
+  isn't a list, or `group_wait: 30`, which has no unit. amlint used to say nothing about most of
+  them, although Alertmanager refuses to load such a config.
 - [Policies](https://danikdanik2013.github.io/amlint/usage/#policies): your team's own rules, under
   `policies:` in `.amlint.yml`. For example, every `severity="critical"` alert reaches a receiver
   with PagerDuty, staging never does, every alert is grouped by `alertname`, or no
@@ -65,6 +69,8 @@
   or turn a remark such as `description:` into a YAML comment.
 
 ### Fixed
+- A value of the wrong type, such as `receiver: [default]`, ended `amlint check` and other commands
+  with a Python traceback. It is now a finding, `bad-value`, that names the place.
 - `amlint diff` missed routing changes when a matcher asks only whether a label is there, such as
   `team!=""` or `team=""`. It said "No routing changes" even when the route for `team!=""` got
   another receiver.

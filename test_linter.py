@@ -7249,3 +7249,166 @@ def test_policies_agree_with_every_alert():
                     == (key == "never_reach")
                 assert f.where in [m.path[-1] for m in router.match(example)]
     assert len(seen) == 4
+
+
+# ── bad-value: a value Alertmanager can't read ───────────────────────
+
+_VALUES = """\
+global: {resolve_timeout: 5m, http_config: {}}
+templates: []
+route:
+  receiver: a
+  group_by: [x]
+  routes:
+    - {receiver: b, matchers: ['a="1"'], mute_time_intervals: [t], continue: false}
+    - {match: {a: "2"}, match_re: {b: "2"}, group_wait: 30s}
+receivers:
+  - {name: a, webhook_configs: [{url: "http://x", send_resolved: true, http_config: {}}]}
+  - {name: b, webhook_configs: [{url: "http://x"}]}
+inhibit_rules:
+  - {source_matchers: ['a="1"'], target_matchers: ['a="2"'], equal: [x]}
+time_intervals:
+  - {name: t, time_intervals: [{weekdays: [monday]}]}
+"""
+
+
+def _with_value(path: str, value):
+    """_VALUES with `value` at a dotted path."""
+    cfg = yaml.safe_load(_VALUES)
+    node, keys = cfg, [int(k) if k.isdigit() else k for k in path.split(".")]
+    for key in keys[:-1]:
+        node = node[key]
+    node[keys[-1]] = value
+    return cfg
+
+
+@pytest.mark.parametrize("path, value, where, said", [
+    ("route.receiver", ["a"], "route.receiver",
+     "receiver must be a single value, not a list. Write receiver: a."),
+    ("route.routes.0.receiver", {"b": 1}, "route.routes[0].receiver",
+     "receiver must be a single value, not a mapping."),
+    ("receivers.1.name", ["b"], "receivers[1].name",
+     "name must be a single value, not a list. Write name: b."),
+    ("time_intervals.0.name", ["t"], "time_intervals[0].name",
+     "name must be a single value, not a list. Write name: t."),
+    ("route.routes.0.mute_time_intervals", "t", "route.routes[0].mute_time_intervals",
+     "mute_time_intervals must be a list, not 't'. Write mute_time_intervals: [t]."),
+    ("route.routes.0.mute_time_intervals", [["t"]], "route.routes[0].mute_time_intervals[0]",
+     "mute_time_intervals[0] must be a single value, not a list. Write t."),
+    ("route.group_by", "x", "route.group_by",
+     "group_by must be a list, not 'x'. Write group_by: [x]."),
+    ("route.group_by", [None], "route.group_by[0]", "group_by[0] is empty, not a label name."),
+    ("route.routes", {"receiver": "b"}, "route.routes",
+     "routes must be a list, not a mapping. Start each entry with a dash."),
+    ("route.routes.1", None, "route.routes[1]", "routes[1] is empty."),
+    ("route.routes.1", "b", "route.routes[1]", "routes[1] must be a mapping, not 'b'."),
+    ("route.routes.0.continue", "true", "route.routes[0].continue",
+     "continue must be true or false, not text. Remove the quotes."),
+    ("route.routes.0.continue", 1, "route.routes[0].continue",
+     "continue must be true or false, not 1."),
+    ("route.routes.0.matchers", 'a="1"', "route.routes[0].matchers",
+     "matchers must be a list, not 'a=\"1\"'."),
+    ("route.routes.1.match", [{"a": "2"}], "route.routes[1].match",
+     "match must be a mapping, not a list. Remove the dash."),
+    ("route.routes.1.match.a", ["2"], "route.routes[1].match.a",
+     "a must be a single value, not a list. Write a: 2."),
+    ("route.routes.1.group_wait", 30, "route.routes[1].group_wait",
+     "group_wait must be a duration, not 30. It needs a unit, such as 30s or 5m."),
+    ("route.routes.1.group_wait", "5 min", "route.routes[1].group_wait",
+     "group_wait must be a duration such as 30s or 5m, not '5 min'."),
+    ("global.resolve_timeout", ["5m"], "global.resolve_timeout",
+     "resolve_timeout must be a single value, not a list. Write resolve_timeout: 5m."),
+    ("global", [1], "global", "global must be a mapping, not a list."),
+    ("global.http_config", True, "global.http_config",
+     "http_config must be a mapping, not true."),
+    ("receivers.0.webhook_configs", {"url": "http://x"}, "receivers[a].webhook_configs",
+     "webhook_configs must be a list, not a mapping. Start each entry with a dash."),
+    ("receivers.0.webhook_configs", [{"url": "http://x"}, None],
+     "receivers[a].webhook_configs[1]", "webhook_configs[1] is empty."),
+    ("receivers.0.webhook_configs.0.send_resolved", "no",
+     "receivers[a].webhook_configs[0].send_resolved",
+     "send_resolved must be true or false, not 'no'."),
+    ("inhibit_rules.0.equal", "x", "inhibit_rules[0].equal",
+     "equal must be a list, not 'x'. Write equal: [x]."),
+    ("templates", "a.tmpl", "templates",
+     "templates must be a list, not 'a.tmpl'. Write templates: [a.tmpl]."),
+])
+def test_bad_value(path, value, where, said):
+    """One finding that names the place. The other checks see what was meant, so they add no
+    error of their own."""
+    cfg = _with_value(path, value)
+    before = json.dumps(cfg)
+    errors = [(f.code, f.where, f.msg) for f in lint(cfg) if f.level == ERROR]
+    assert errors == [
+        ("bad-value", where, f"{said} Alertmanager will refuse to load this config.")]
+    assert json.dumps(cfg) == before
+
+
+@pytest.mark.parametrize("path, value", [
+    ("route.group_by", None), ("route.routes", []), ("global", None), ("global", {}),
+    ("route.routes.1.group_wait", 0), ("route.routes.1.group_wait", None),
+    ("route.routes.0.continue", None), ("inhibit_rules.0", None), ("templates", [None]),
+    ("route.routes.1.match.a", 2), ("route.routes.1.match.a", True), ("route.receiver", "a"),
+    # filled in before Alertmanager reads the file
+    ("route.routes.1.group_wait", "${WAIT}"), ("route.routes.0.continue", "{{ .continue }}"),
+    ("route.group_by", "$(GROUP_BY)"),
+])
+def test_values_alertmanager_reads(path, value):
+    assert [f.msg for f in lint(_with_value(path, value)) if f.code == "bad-value"] == []
+
+
+def test_lint_survives_any_value():
+    """Whatever type a value has, every check runs, and `readable` changes nothing twice."""
+    import copy
+    import random
+
+    from amlint.values import readable
+    rng = random.Random(7)
+    junk = [None, 0, 5, "", "abc", [], {}, [1], [None], {"a": 1}, [[1]], True, 1.5, [{"a": 1}]]
+
+    def places(node):
+        for key in (list(node) if isinstance(node, dict) else range(len(node))):
+            yield node, key
+            if isinstance(node[key], (dict, list)):
+                yield from places(node[key])
+    for _ in range(1500):
+        cfg = yaml.safe_load(_VALUES)
+        for _ in range(rng.randrange(1, 4)):
+            node, key = rng.choice(list(places(cfg)))
+            node[key] = copy.deepcopy(rng.choice(junk))
+        lint(cfg)
+        fixed, _ = readable(cfg)
+        # an entry left empty and a duration it can't read stay as they are
+        assert [f.msg for f in readable(fixed)[1]
+                if "is empty" not in f.msg and "must be a duration" not in f.msg] == []
+
+
+def test_bad_value_in_the_commands(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    good = _VALUES.replace("receiver: b, ", "receiver: b, group_wait: 1m, ")
+    (tmp_path / "good.yml").write_text(good)
+    (tmp_path / "bad.yml").write_text(good.replace("receiver: b", "receiver: [b]").replace(
+        "match: {a: \"2\"}", "match: [[1]]"))
+    (tmp_path / "tests.yml").write_text("- {name: x, labels: {a: 1}, expect: [b]}\n")
+    warnings = ["warning: bad.yml:7: receiver must be a single value, not a list. Write receiver: "
+                "b. Alertmanager will refuse to load this config.",
+                "warning: bad.yml:8: match must be a mapping, not a list. Alertmanager will refuse "
+                "to load this config."]
+
+    code, out, err = _main(capsys, "check", "bad.yml", "--format", "json")
+    assert code == 1 and err == ""
+    assert [(f["code"], f["line"]) for f in json.loads(out) if f["level"] == "error"] == [
+        ("bad-value", 7), ("bad-value", 8)]
+    code, out, err = _main(capsys, "diff", "good.yml", "bad.yml")
+    assert code == 1 and out.count("NEW    [bad-value]") == 2 and err == ""
+    assert "→  b" in _main(capsys, "tree", "bad.yml")[1]
+    # each is said once, also when the value stays in the config
+    (tmp_path / "more.yml").write_text(good.replace("group_wait: 1m", "group_wait: 30").replace(
+        "inhibit_rules:", "  - {name: c, webhook_configs: [null]}\ninhibit_rules:"))
+    out = _main(capsys, "check", "more.yml", "--format", "json", "--only", "bad-value")[1]
+    assert [f["where"] for f in json.loads(out)] == [
+        "route.routes[0].group_wait", "receivers[c].webhook_configs[0]"]
+    # no findings here, so they say it on stderr
+    for argv in (["route", "bad.yml", "a=1"], ["test", "bad.yml", "tests.yml", "--coverage"]):
+        code, out, err = _main(capsys, *argv)
+        assert code == 0 and "b" in out and err.splitlines() == warnings

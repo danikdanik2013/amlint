@@ -277,6 +277,7 @@ class Loaded:
         # (code, where) of findings about what the operator adds, such as the continue: true
         # on a resource's route when it is the last one
         self.by_design = by_design or set()
+        self.unreadable: list = []  # the bad-value findings; `cfg` is without these values
         # the config is kept where plain-text secrets belong (a Kubernetes Secret, the
         # operator's resources), or where *_file fields can't be used (Mimir rejects them)
         self.secrets_ok = False
@@ -493,7 +494,16 @@ def load_input(text: str, input_format: Optional[str] = None,
     """Read `text` in `input_format` (one of FORMATS; None or "auto" detects it).
     `matcher_strategy` overrides the alertmanagerConfigMatcherStrategy found in the input.
     `path` is the file `text` came from: Grafana's provisioning reads the files next to it
-    too."""
+    too. Values of a type Alertmanager can't read are left out of `cfg` and listed in
+    `unreadable`."""
+    from .values import readable
+    loaded = _load_input(text, input_format, matcher_strategy, path)
+    loaded.cfg, loaded.unreadable = readable(loaded.cfg)
+    return loaded
+
+
+def _load_input(text: str, input_format: Optional[str], matcher_strategy: Optional[str],
+                path: Optional[str]) -> Loaded:
     fmt = input_format or "auto"
     if fmt == "alertmanager":
         # exactly what amlint has always read: one plain document
