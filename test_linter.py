@@ -3,6 +3,9 @@
 import json
 import os
 import re
+import subprocess
+import sys
+import textwrap
 
 import pytest
 import yaml
@@ -290,6 +293,52 @@ def test_cli_file_not_found():
     with pytest.raises(SystemExit) as exc:
         main(["check", "/nonexistent/path.yml"])
     assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("command", [
+    ["check", "BAD"], ["check", "GOOD", "BAD"], ["fix", "BAD"], ["tree", "BAD"],
+    ["route", "BAD", "a=b"], ["test", "GOOD", "BAD"], ["test", "BAD", "GOOD"],
+    ["diff", "GOOD", "BAD"], ["replay", "GOOD", "BAD", "--history", "x"],
+])
+def test_cli_explains_files_it_cannot_read(tmp_path, capsys, command):
+    good, folder, binary = tmp_path / "good.yml", tmp_path / "k8s", tmp_path / "bin.yml"
+    good.write_text("route: {receiver: a}\nreceivers: [{name: a}]\n")
+    folder.mkdir()
+    binary.write_bytes(b"\xff\xfer\x00")
+
+    def error(bad):
+        with pytest.raises(SystemExit) as exc:
+            main([{"GOOD": str(good), "BAD": str(bad)}.get(a, a) for a in command])
+        assert exc.value.code == 2
+        return capsys.readouterr().err.replace("\n", " ")
+
+    assert error(folder).endswith(f"Cannot read {folder}: it's a directory. "
+                                  "Name the file to read. ")
+    for name in ("notes.txt", "b.yml", "a.yaml"):
+        (folder / name).write_text("")
+    assert error(folder).endswith(f"Name the file to read, such as {folder / 'a.yaml'}. ")
+    assert error(binary).endswith(f"Cannot read {binary}: it isn't UTF-8 text ")
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0,
+                    reason="root reads every file")
+@pytest.mark.parametrize("command", ["check", "fix"])
+def test_cli_explains_files_it_may_not_read(tmp_path, capsys, command):
+    path = tmp_path / "secret.yml"
+    path.write_text("route: {receiver: a}\n")
+    path.chmod(0)
+    with pytest.raises(SystemExit) as exc:
+        main([command, str(path)])
+    assert exc.value.code == 2
+    err = capsys.readouterr().err.replace("\n", " ")
+    assert err == f"Cannot read {path}: Permission denied "
+
+
+def test_cli_explains_a_stdin_that_is_not_text(tmp_path):
+    p = subprocess.run([sys.executable, "-m", "amlint.cli", "check", "-"], input=b"\xff\xfer\x00",
+                       capture_output=True, env={**os.environ, "PYTHONUTF8": "0",
+                                                 "PYTHONIOENCODING": "utf-8:strict"})
+    assert (p.returncode, p.stderr.decode()) == (2, "Cannot read <stdin>: it isn't UTF-8 text\n")
 
 
 # ── Integration field checks ─────────────────────────────────────────
@@ -1906,6 +1955,104 @@ def test_cli_test_invalid_cases_fail(tmp_path, capsys, case, message):
     tests_path.write_text(yaml.dump([case]))
     assert main(["test", str(cfg_path), str(tests_path)]) == 1
     assert message in capsys.readouterr().out
+
+
+_TYPOS = """\
+- name: muted
+  labels: {team: infra}
+  expect: [infra-slack]
+  inhibitted: true
+- {name: labels, lables: {team: infra}, expect: [default]}
+- name: receivers
+  labels: {team: infra}
+  Recievers: [infra-slack]
+- name: no such key
+  labels: {team: infra}
+  expect: [infra-slack]
+  severity: critical
+- name: two
+  label: {team: infra}
+  expcet: [infra-slack]
+- name: fine
+  labels: {team: infra}
+  firing: []
+  expect: [infra-slack]
+"""
+
+
+@pytest.mark.parametrize("wrap", [False, True])
+def test_cli_test_unknown_keys_fail_with_a_hint(tmp_path, capsys, wrap):
+    cfg_path = _write_test_config(tmp_path)
+    path = tmp_path / "tests.yml"
+    path.write_text("tests:\n" + textwrap.indent(_TYPOS, "  ") if wrap else _TYPOS)
+    assert main(["test", str(cfg_path), str(path), "--format", "json", "--coverage"]) == 1
+    doc = json.loads(capsys.readouterr().out)
+    at = lambda line: f"{path}:{line + wrap}"  # noqa: E731
+    assert [r.get("error") for r in doc["tests"]] == [
+        f"{at(4)}: unknown key inhibitted:, did you mean inhibited:?",
+        f"{at(5)}: unknown key lables:, did you mean labels:?",
+        f"{at(8)}: unknown key Recievers:, did you mean receivers:?",
+        f"{at(12)}: unknown key severity:. A case can have name:, labels:, firing:, inhibited: "
+        f"and one of expect:, receiver:, receivers:, drop:",
+        f"{at(14)}: unknown key label:, did you mean labels:?",
+        None,
+    ]
+    assert [r["passed"] for r in doc["tests"]] == [False] * 5 + [True]
+    assert main(["test", str(cfg_path), str(path)]) == 1
+    out = capsys.readouterr().out
+    assert f"✗  muted\n     {at(4)}: unknown key inhibitted:, did you mean inhibited:?\n" in out
+    assert "5 failed  ·  1 passed" in out
+
+
+def test_cli_test_unknown_keys_and_yaml_anchors(tmp_path, capsys):
+    cfg_path = _write_test_config(tmp_path)
+    path = tmp_path / "tests.yml"
+    path.write_text("""\
+shared:                       # keys next to tests: are free for anchors
+  infra: &infra
+    labels: {team: infra}
+    expect: [infra-slack]
+  typo: &typo
+    labels: {team: infra}
+    recever: infra-slack
+tests:
+  - {<<: *infra, name: merged}
+  - name: merged typo
+    <<: *typo
+  - *typo
+""")
+    assert main(["test", str(cfg_path), str(path), "--format", "json"]) == 1
+    results = json.loads(capsys.readouterr().out)
+    assert [r.get("error") for r in results] == [None] + [
+        f"{path}:7: unknown key recever:, did you mean receiver:?"] * 2
+
+
+@pytest.mark.parametrize("text, line", [
+    ("base: &base\n  tests:\n    - {labels: {}, expect: [default], on: 1}\n<<: *base\n", 3),
+    ("tests: []\ntests:\n  - {labels: {}, expect: [default]}\n  - {expect: [default], on: 1}\n", 4),
+    ("- &a {labels: {}, expect: [default]}\n- <<: [*a, {on: 1}]\n", 2),
+    ("- {labels: {}, expect: [default], on: 1}\n", 1),  # YAML reads the key as true
+    ("- {labels: {}, expect: [default], 1: 1}\n", 1),
+    ("- {labels: {}, expect: [default], ~: 1}\n", 1),
+])
+def test_cli_test_unknown_keys_in_unusual_yaml(tmp_path, capsys, text, line):
+    cfg_path = _write_test_config(tmp_path)
+    path = tmp_path / "tests.yml"
+    path.write_text(text)
+    assert main(["test", str(cfg_path), str(path), "--format", "json"]) == 1
+    results = json.loads(capsys.readouterr().out)
+    assert [r["passed"] for r in results] == [True] * (len(results) - 1) + [False]
+    assert results[-1]["error"].startswith(f"{path}:{line}: unknown key ")
+
+
+def test_cli_test_unknown_keys_name_the_right_file(tmp_path, capsys, monkeypatch):
+    cfg_path = _write_test_config(tmp_path)
+    (tmp_path / "a.yml").write_text("- {labels: {team: infra}, expect: [infra-slack]}\n")
+    (tmp_path / "b.yml").write_text("- labels: {team: infra}\n  expects: [infra-slack]\n")
+    (tmp_path / ".amlint.yml").write_text("tests: {config.yml: [a.yml, b.yml]}\n")
+    monkeypatch.chdir(tmp_path)
+    assert main(["test", str(cfg_path)]) == 1
+    assert "b.yml:2: unknown key expects:, did you mean expect:?" in capsys.readouterr().out
 
 
 def test_cli_test_unsimulatable_config_exits_2(tmp_path, capsys):
