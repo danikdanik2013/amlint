@@ -56,6 +56,57 @@ left alone.
 
 ---
 
+## unknown-key
+
+**Level:** error · **amtool:** also catches it
+
+**What goes wrong:** The config has a key Alertmanager doesn't have at that place. It is
+misspelled, or belongs somewhere else.
+
+```yaml title="Bad"
+route:
+  receiver: default
+  groupBy: [alertname]       # it's group_by
+receivers:
+  - name: default
+    send_resolved: true      # goes in the entry below
+    webhook_configs:
+      - url: http://alerts.example.com/hook
+```
+
+**What Alertmanager does:** Refuses to load the config:
+`field groupBy not found in type config.plain`.
+
+**How to fix:** amlint says which key you probably meant, or where the key goes:
+
+```text
+Unknown key 'groupBy'. Did you mean group_by?
+Unknown key 'send_resolved'. It goes in an entry of the receiver, such as webhook_configs.
+```
+
+```yaml title="Fixed"
+route:
+  receiver: default
+  group_by: [alertname]
+receivers:
+  - name: default
+    webhook_configs:
+      - url: http://alerts.example.com/hook
+        send_resolved: true
+```
+
+**Good to know:**
+
+- amlint knows the keys of Alertmanager 0.35. An older Alertmanager can still refuse a newer key,
+  such as `post_updates_to_thread` in `slack_configs`, and amlint doesn't say so.
+- With an Alertmanager newer than 0.35, a new key can be fine. Put
+  `# amlint: disable=unknown-key` on it until amlint knows it.
+- Keys of your own, such as `x-defaults:` for YAML anchors, aren't allowed either.
+- Grafana's files and AlertmanagerConfig resources have keys of their own. amlint doesn't check
+  those.
+
+---
+
 ## no-root-route
 
 **Level:** error · **amtool:** also catches it

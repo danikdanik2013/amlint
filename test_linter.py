@@ -7412,3 +7412,146 @@ def test_bad_value_in_the_commands(tmp_path, monkeypatch, capsys):
     for argv in (["route", "bad.yml", "a=1"], ["test", "bad.yml", "tests.yml", "--coverage"]):
         code, out, err = _main(capsys, *argv)
         assert code == 0 and "b" in out and err.splitlines() == warnings
+
+
+# ── unknown-key: a key Alertmanager doesn't have there ───────────────
+
+_REFUSES = "Alertmanager will refuse to load this config."
+
+
+def _errors(cfg):
+    return [(f.code, f.where, f.msg) for f in lint(cfg) if f.level == ERROR]
+
+
+@pytest.mark.parametrize("old, new, where, said", [
+    ("    - {receiver: b", "    - {reciever: b", "route.routes[0].reciever",
+     "Unknown key 'reciever'. Did you mean receiver?"),
+    ("  group_by: [x]", "  groupBy: [x]", "route.groupBy",
+     "Unknown key 'groupBy'. Did you mean group_by?"),
+    ("inhibit_rules:", "inhibit_rule:", "inhibit_rule",
+     "Unknown key 'inhibit_rule'. Did you mean inhibit_rules?"),
+    ("receiver: a", "reciever: a", "route.reciever",
+     "Unknown key 'reciever'. Did you mean receiver?"),
+    ("send_resolved: true", "send_resolve: true", "receivers[a].webhook_configs[0].send_resolve",
+     "Unknown key 'send_resolve'. Did you mean send_resolved?"),
+    ("http_config: {}}]", "http_config: {tls_config: {ca_fil: x}}}]",
+     "receivers[a].webhook_configs[0].http_config.tls_config.ca_fil",
+     "Unknown key 'ca_fil'. Did you mean ca_file?"),
+    ("weekdays: [monday]", "weekday: [monday]", "time_intervals[0].time_intervals[0].weekday",
+     "Unknown key 'weekday'. Did you mean weekdays?"),
+    # a key of another place
+    ("  group_by: [x]", "  resolve_timeout: 5m", "route.resolve_timeout",
+     "Unknown key 'resolve_timeout'. It goes in global."),
+    ("name: b, ", "name: b, send_resolved: true, ", "receivers[b].send_resolved",
+     "Unknown key 'send_resolved'. It goes in an entry of the receiver, such as webhook_configs."),
+    ("templates: []", "slack_configs: []", "slack_configs",
+     "Unknown key 'slack_configs'. It goes in a receiver."),
+    ("equal: [x]", "matchers: [x=y]", "inhibit_rules[0].matchers",
+     "Unknown key 'matchers'. Write source_matchers and target_matchers."),
+    ("mute_time_intervals: [t]", "time_intervals: [t]", "route.routes[0].time_intervals",
+     "Unknown key 'time_intervals'. Did you mean mute_time_intervals or active_time_intervals?"),
+    ("  group_by: [x]", "  name: main", "route.name",
+     "Unknown key 'name'. No Alertmanager up to 0.35 has it here."),
+    ("  group_by: [x]", "  priority: 1", "route.priority",
+     "Unknown key 'priority'. No Alertmanager up to 0.35 has it here."),
+    ("templates: []", "x-defaults: {}", "x-defaults",
+     "Unknown key 'x-defaults'. No Alertmanager up to 0.35 has it here."),
+])
+def test_unknown_key(old, new, where, said):
+    """One finding: the other checks see the key that was meant."""
+    assert _VALUES.count(old) >= 1
+    cfg = yaml.safe_load(_VALUES.replace(old, new, 1))
+    assert _errors(cfg) == [("unknown-key", where, f"{said} {_REFUSES}")]
+
+
+def test_unknown_key_next_to_the_right_one():
+    """Then the right one counts, and nothing is guessed."""
+    cfg = yaml.safe_load(_VALUES.replace("receiver: a", "receiver: a\n  reciever: nobody", 1))
+    assert [(c, w) for c, w, _ in _errors(cfg)] == [("unknown-key", "route.reciever")]
+
+
+def test_many_unknown_keys_are_one_finding():
+    """Some other file, such as the values of a chart that has a `route:` too."""
+    cfg = yaml.safe_load("image: x\nreplicas: 1\nservice: {}\nroute: {receiver: a}\n"
+                         "receivers: [{name: a}]\nresources: {}\naffinity: {}\ntemplate: []\n")
+    assert _errors(cfg) == [
+        ("unknown-key", "template", f"Unknown key 'template'. Did you mean templates? {_REFUSES}"),
+        ("unknown-key", "image", "Unknown keys 'image', 'replicas', 'service' and 2 more. No "
+                                 f"Alertmanager up to 0.35 has them here. {_REFUSES}")]
+
+
+def test_problems_below_a_misspelled_key():
+    cfg = yaml.safe_load(_VALUES.replace("receivers:", "recievers:").replace(
+        "send_resolved: true", "send_resolve: 5"))
+    assert [(c, w) for c, w, _ in _errors(cfg)] == [
+        ("unknown-key", "recievers"),
+        ("unknown-key", "recievers[0].webhook_configs[0].send_resolve"),
+        ("bad-value", "recievers[0].webhook_configs[0].send_resolve")]
+
+
+def test_keys_of_your_own_are_fine():
+    """Labels, headers and details take any key, and a template fills in others."""
+    cfg = yaml.safe_load("""\
+route:
+  receiver: a
+  routes: [{receiver: a, match: {any label: x}, match_re: {other: x}, labels: {tier: gold}}]
+receivers:
+  - name: a
+    labels: {owner: db}
+    email_configs: [{to: a@b.c, smarthost: "b:25", from: x@y.z, headers: {X-Any: x}}]
+    pagerduty_configs: [{routing_key: x, details: {any: x}, links: [{href: x, text: x}]}]
+    opsgenie_configs: [{api_key: x, details: {any: x}}]
+    webhook_configs:
+      - url: http://x
+        payload: {any: {thing: [1]}}
+        http_config:
+          http_headers: {X-Scope-OrgID: {values: [a]}}
+          proxy_connect_header: {X-Any: [a]}
+          oauth2: {client_id: x, token_url: x, endpoint_params: {any: x}}
+    jira_configs: [{project: x, issue_type: x, summary: text, description: {template: x},
+                    fields: {customfield_1: {any: x}}}]
+tracing: {endpoint: x, headers: {any: x}}
+"${EXTRA}": {}
+""")
+    assert [e for e in _errors(cfg) if e[0] in ("unknown-key", "bad-value")] == []
+
+
+def test_every_integration_has_its_keys():
+    from amlint.keys import RECEIVER
+    from amlint.linter import _INTEGRATION_KEYS, _SECRET_FIELDS
+    assert _INTEGRATION_KEYS - {"grafana_managed_receiver_configs"} == {
+        key for key in RECEIVER if key.endswith("_configs")}
+    for section, fields in _SECRET_FIELDS.items():
+        if section != "global":
+            [known] = RECEIVER[section]
+            for field, (file_field, _) in fields.items():
+                *above, name = field.split(".")
+                place = known[above[0]] if above else known
+                assert name in place and (file_field is None or file_field in place), field
+
+
+def test_unknown_key_in_the_commands(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "bad.yml").write_text(_VALUES.replace("receiver: b", "reciever: b"))
+    (tmp_path / "ok.yml").write_text(_VALUES.replace(
+        "    - {receiver: b", "    # amlint: disable=unknown-key\n    - {reciever: b"))
+    code, out, _ = _main(capsys, "check", "bad.yml", "--format", "json")
+    [f] = [f for f in json.loads(out) if f["level"] == "error"]
+    assert code == 1 and (f["code"], f["line"]) == ("unknown-key", 7)
+    assert _main(capsys, "check", "ok.yml")[0] == 0
+    code, out, err = _main(capsys, "route", "bad.yml", "a=1")
+    assert code == 0 and "b" in out
+    assert err == f"warning: bad.yml:7: Unknown key 'reciever'. Did you mean receiver? {_REFUSES}\n"
+    # fix leaves a key alone that it can't be sure of
+    text = _VALUES.replace("match: {a: \"2\"}", "matc: {a: \"2\"}")
+    (tmp_path / "fix.yml").write_text(text)
+    _main(capsys, "fix", "fix.yml")
+    assert 'matc: {a: "2"}' in (tmp_path / "fix.yml").read_text()
+
+
+def test_a_running_alertmanager_knows_its_keys(running, capsys):
+    """It has loaded them, so a newer one may have keys that amlint doesn't know."""
+    running.config = _DEPLOYED.replace("receiver: default\n", "receiver: default\n  new_key: 1\n")
+    _, out, err = _main(capsys, "check", running.url, "--format", "json")
+    assert "unknown-key" not in out and err == ""
+    assert _main(capsys, "route", running.url, "team=db")[2] == ""

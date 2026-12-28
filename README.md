@@ -130,7 +130,7 @@ Full guide: [usage docs](https://danikdanik2013.github.io/amlint/usage/).
 
 ## What it catches
 
-51 checks. 28 of them catch things amtool doesn't, because the config is valid and simply
+52 checks. 28 of them catch things amtool doesn't, because the config is valid and simply
 behaves differently than you expect, or uses syntax Alertmanager has deprecated:
 
 - **Alerts that reach nobody.** A route points at a receiver that has no integration, or a
@@ -158,8 +158,8 @@ behaves differently than you expect, or uses syntax Alertmanager has deprecated:
 - **Secrets in plain text**: API keys, tokens and webhook URLs written into the config
   instead of read from a file.
 
-The other 23 checks repeat what amtool already rejects: undefined receivers, missing
-webhook URLs or API keys, bad regexes. They're there so one tool gives you one report, in
+The other 24 checks repeat what amtool already rejects: misspelled keys, undefined
+receivers, missing webhook URLs or API keys, bad regexes. They're there so one tool gives you one report, in
 one format.
 
 [All checks with examples →](https://danikdanik2013.github.io/amlint/checks/)

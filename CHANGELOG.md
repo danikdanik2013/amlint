@@ -51,6 +51,10 @@
   values that Alertmanager can't read, and says what to write instead: `group_by: alertname`, which
   isn't a list, or `group_wait: 30`, which has no unit. amlint used to say nothing about most of
   them, although Alertmanager refuses to load such a config.
+- The check [`unknown-key`](https://danikdanik2013.github.io/amlint/checks/routing/#unknown-key)
+  reports keys that Alertmanager doesn't have, for which it refuses to load the config, and says
+  what you probably meant: `reciever` is `receiver`, and `send_resolved` goes in an entry of the
+  receiver. It knows every key of Alertmanager 0.35.1, compared with the real `amtool`.
 - [Policies](https://danikdanik2013.github.io/amlint/usage/#policies): your team's own rules, under
   `policies:` in `.amlint.yml`. For example, every `severity="critical"` alert reaches a receiver
   with PagerDuty, staging never does, every alert is grouped by `alertname`, or no

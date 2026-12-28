@@ -212,6 +212,7 @@ def _load_config(path, input_format=None, matcher_strategy=None, login=None, lin
     content = _ask("the running config", live.fetch, path, login)
     loaded = _load_input(path, content, "alertmanager")
     live.restore_empty_regexes(loaded.cfg)
+    loaded.unreadable = []  # it has loaded this config: a newer one may have keys of its own
     return loaded
 
 
@@ -425,10 +426,10 @@ def _load_rules(patterns, proj):
     return alerts
 
 
-def _warn_if_rule_file(path, cfg) -> None:
+def _warn_if_rule_file(path, loaded) -> None:
     """An unquoted --rules glob expands in the shell, and all but the first file end up
     as configs to check."""
-    if isinstance(cfg.get("groups"), list) and "route" not in cfg:
+    if "route" not in loaded.cfg and any(f.where == "groups" for f in loaded.unreadable):
         err_console.print(
             f"[yellow]warning:[/yellow] {escape(_display(path))} looks like a Prometheus rule "
             f"file, not an Alertmanager config. Quote the --rules glob so the shell doesn't "
@@ -448,7 +449,7 @@ def _cmd_check(args):
         loaded, findings = _lint_file(path, ignore=ignore, severity=severity, only=only or None,
                                       rules=rules, policies=policies, **options)
         if args.rules:
-            _warn_if_rule_file(path, loaded.cfg)
+            _warn_if_rule_file(path, loaded)
         all_findings.append((path, findings))
 
     if args.format == "json":

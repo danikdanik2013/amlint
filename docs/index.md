@@ -57,7 +57,7 @@ fix a finding, run `amlint explain <check>`, for example `amlint explain unreach
 
 ## What it catches
 
-There are 51 checks. 28 of them find configs that amtool accepts but that don't behave the
+There are 52 checks. 28 of them find configs that amtool accepts but that don't behave the
 way you expect, or use syntax Alertmanager has deprecated:
 
 - **Alerts that reach nobody.** A route points at a receiver with no integration, or a
@@ -78,7 +78,7 @@ way you expect, or use syntax Alertmanager has deprecated:
 - **Secrets in plain text**: API keys and webhook URLs written into the config instead of
   read from a file.
 
-The other 23 repeat what amtool already rejects, so one tool gives you one report.
+The other 24 repeat what amtool already rejects, so one tool gives you one report.
 [See all checks](checks/index.md).
 
 ## Why not just amtool?

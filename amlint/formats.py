@@ -133,6 +133,10 @@ class _Region:
     def suppressed(self, code: str, where: str) -> bool:
         raise NotImplementedError
 
+    def foreign(self, where: str) -> bool:
+        """Whether `where` was read from something other than an Alertmanager config."""
+        return False
+
 
 def _join(prefix: str, where: str) -> str:
     if not prefix or not where:
@@ -219,8 +223,9 @@ class _Merged(_Region):
     """A config put together from several regions: each registered path prefix maps to a
     path in one region (for AlertmanagerConfig resources, with keys back in camelCase)."""
 
-    def __init__(self, default: _Region) -> None:
+    def __init__(self, default: _Region, foreign: bool = False) -> None:
         self._parts: Dict[str, Tuple[_Region, str, bool]] = {"": (default, "", False)}
+        self._foreign = foreign  # the default region too
 
     def add(self, prefix: str, region: _Region, target: str, camel: bool = False) -> None:
         self._parts.setdefault(prefix, (region, target, camel))
@@ -243,6 +248,10 @@ class _Merged(_Region):
     def suppressed(self, code: str, where: str) -> bool:
         region, path = self._resolve(where)
         return region.suppressed(code, path)
+
+    def foreign(self, where: str) -> bool:
+        region, path = self._resolve(where)
+        return self._foreign or region is not self._parts[""][0] or region.foreign(path)
 
 
 class _Spans:
@@ -277,7 +286,8 @@ class Loaded:
         # (code, where) of findings about what the operator adds, such as the continue: true
         # on a resource's route when it is the last one
         self.by_design = by_design or set()
-        self.unreadable: list = []  # the bad-value findings; `cfg` is without these values
+        # the bad-value and unknown-key findings; `cfg` is without these values and keys
+        self.unreadable: list = []
         # the config is kept where plain-text secrets belong (a Kubernetes Secret, the
         # operator's resources), or where *_file fields can't be used (Mimir rejects them)
         self.secrets_ok = False
@@ -291,6 +301,13 @@ class Loaded:
     def locate(self, where: str) -> Position:
         """Line and column in the input of a path in `cfg`, or of its nearest parent."""
         return self._region.locate(where or "")
+
+    def foreign(self, where: str) -> bool:
+        """Whether a key in `cfg` comes from something other than an Alertmanager config, which has
+        keys of its own: Grafana's files, the operator's resources, the `enabled` switch that the
+        prometheus chart has next to the config and leaves out of it."""
+        return (self.format == "grafana" or self._region.foreign(where)
+                or where == "enabled" and self.format in ("helm", "alertmanagerconfig"))
 
     def keep(self, code: str, where: str) -> bool:
         """False when an `# amlint:` comment disables the finding, or it is in the
@@ -494,11 +511,11 @@ def load_input(text: str, input_format: Optional[str] = None,
     """Read `text` in `input_format` (one of FORMATS; None or "auto" detects it).
     `matcher_strategy` overrides the alertmanagerConfigMatcherStrategy found in the input.
     `path` is the file `text` came from: Grafana's provisioning reads the files next to it
-    too. Values of a type Alertmanager can't read are left out of `cfg` and listed in
-    `unreadable`."""
+    too. Values and keys that Alertmanager can't read are left out of `cfg` and listed
+    in `unreadable`."""
     from .values import readable
     loaded = _load_input(text, input_format, matcher_strategy, path)
-    loaded.cfg, loaded.unreadable = readable(loaded.cfg)
+    loaded.cfg, loaded.unreadable = readable(loaded.cfg, loaded.foreign)
     return loaded
 
 
@@ -1093,7 +1110,7 @@ def _global_base(cr: _CR, am: _Doc, outer: Suppressions) -> Tuple[dict, _Region]
     matcher is added, and global settings come from the Alertmanager resource."""
     cr_region = _Direct(cr.doc.smap, "", outer)
     am_region = _Direct(am.smap, "spec.alertmanagerConfiguration", outer)
-    region = _Merged(_Direct(cr.doc.smap, "spec", outer))
+    region = _Merged(_Direct(cr.doc.smap, "spec", outer), foreign=True)
     cfg: dict = {}
     settings = am.get("spec", "alertmanagerConfiguration")
     g = settings.get("global") if isinstance(settings, dict) else None

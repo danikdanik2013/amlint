@@ -3,7 +3,7 @@
 amlint's checks catch Alertmanager config mistakes that lose alerts, send them to the wrong
 place, or mute them when they shouldn't be.
 
-amlint has **51 checks**. `amtool check-config` also catches **23** of them: Alertmanager
+amlint has **52 checks**. `amtool check-config` also catches **24** of them: Alertmanager
 refuses to load those configs, and amlint reports them so one run covers everything. The
 other **28** are configs that amtool accepts and Alertmanager runs, just not the way you
 meant, or not for much longer. Those are the main reason to run amlint.
@@ -24,6 +24,7 @@ catches it too.
 | area | check | level | amtool | what it flags |
 |------|-------|-------|:------:|---------------|
 | Routing | [`bad-value`](routing.md#bad-value) | error | ✓ | A value has a type Alertmanager can't read there: a list for a name, text for a list, a time without a unit. |
+| Routing | [`unknown-key`](routing.md#unknown-key) | error | ✓ | A key Alertmanager doesn't have at this place, such as a misspelled one. |
 | Routing | [`no-root-route`](routing.md#no-root-route) | error | ✓ | The config has no `route:` key. |
 | Routing | [`invalid-root-route`](routing.md#invalid-root-route) | error | ✓ | The root route has no receiver, or has matchers, `continue: true` or time intervals. |
 | Routing | [`undefined-receiver`](routing.md#undefined-receiver) | error | ✓ | A route names a receiver that isn't defined in `receivers:`. |

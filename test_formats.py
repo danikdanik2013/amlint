@@ -13,7 +13,8 @@ import pytest
 import yaml
 
 from amlint.cli import main
-from amlint.formats import FormatError, load_input
+from amlint.formats import FormatError, apply_locations, load_input
+from amlint.linter import lint
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _FORMATS = os.path.join(_HERE, "testdata", "formats")
@@ -1320,3 +1321,62 @@ def test_grafana_skips_alertmanager_only_codes(tmp_path, capsys):
     assert codes(findings) == []
     _, findings, _ = check(capsys, path, "--input-format", "alertmanager")
     assert {"unused-receiver", "global-resolve-timeout-missing"} <= set(codes(findings))
+
+
+# ── unknown-key ──────────────────────────────────────────────────────
+
+def _unknown_keys(text):
+    loaded = load_input(doc(text))
+    return [(f.where, f.line) for f in apply_locations(
+        lint(loaded.cfg, unreadable=loaded.unreadable), loaded) if f.code == "unknown-key"]
+
+
+def test_unknown_keys_in_helm_values():
+    """`enabled` is the prometheus chart's own switch, which it leaves out of the config."""
+    values = """
+        alertmanager:
+          config:
+            enabled: true
+            route:
+              receiver: "null"
+              grupo_wait: 30s
+        """
+    assert _unknown_keys(values) == [("route.grupo_wait", 6)]
+
+
+def test_unknown_keys_in_a_secret():
+    assert _unknown_keys("""
+        apiVersion: v1
+        kind: Secret
+        metadata: {name: alertmanager-main}
+        stringData:
+          alertmanager.yaml: |
+            enabled: true
+            route: {receiver: a}
+            receivers: [{name: a}]
+        """) == [("enabled", 6)]
+
+
+def test_unknown_keys_next_to_operator_resources():
+    """The base config is Alertmanager's own; the resources' keys are Kubernetes' business."""
+    assert _unknown_keys("""
+        apiVersion: v1
+        kind: Secret
+        metadata: {name: alertmanager-main, namespace: monitoring}
+        stringData:
+          alertmanager.yaml: |
+            route: {receiver: a, grupo_wait: 30s}
+            receivers: [{name: a, slack_config: []}]
+        ---
+        apiVersion: monitoring.coreos.com/v1alpha1
+        kind: AlertmanagerConfig
+        metadata: {name: team, namespace: team}
+        spec:
+          route: {receiver: b, someKey: x}
+          receivers:
+            - name: b
+              webhookConfigs:
+                - urlSecret: {name: x, key: y}
+                  someKey: x
+                  httpConfig: {bearerTokenSecret: {name: x, key: y}}
+        """) == [("route.grupo_wait", 6), ("receivers[a].slack_config", 7)]

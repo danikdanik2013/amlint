@@ -10,6 +10,7 @@
 # syntactically/structurally valid, load fine, and Alertmanager runs without complaint —
 # they just don't do what you meant.
 ALSO_CAUGHT_BY_AMTOOL = {
+    "unknown-key",
     "bad-value",
     "undefined-receiver",
     "undefined-time-interval",
@@ -38,7 +39,7 @@ ALSO_CAUGHT_BY_AMTOOL = {
 # The docs page (docs/checks/<page>.md) with a section for each check, headed by its code.
 _DOCS_PAGES = {
     "routing": (
-        "bad-value", "no-root-route", "invalid-root-route", "undefined-receiver",
+        "bad-value", "unknown-key", "no-root-route", "invalid-root-route", "undefined-receiver",
         "groupby-ellipsis", "bad-regex", "bad-matcher", "bad-match-label", "unreachable-route",
         "route-match-collision", "shadowed-route", "stripped-brace", "useless-continue",
         "deep-nesting", "deprecated-match", "policy",
@@ -102,6 +103,35 @@ receivers:
   - name: default
     webhook_configs:
       - url: 'http://example.org/hook'""",
+    },
+
+    "unknown-key": {
+        "level": "error",
+        "summary": "A key Alertmanager doesn't have at this place, such as a misspelled one.",
+        "why": (
+            "Alertmanager reads its config strictly: with a key it doesn't know, it refuses to "
+            "load the whole config. amlint knows every key up to Alertmanager 0.35 and says "
+            "which one you probably meant, or where the key goes. The other checks go on as if "
+            "it were spelled right."
+        ),
+        "bad": """\
+route:
+  receiver: default
+  groupBy: [alertname]       # it's group_by
+receivers:
+  - name: default
+    send_resolved: true      # goes in the entry below
+    webhook_configs:
+      - url: 'http://example.org/hook'""",
+        "good": """\
+route:
+  receiver: default
+  group_by: [alertname]
+receivers:
+  - name: default
+    webhook_configs:
+      - url: 'http://example.org/hook'
+        send_resolved: true""",
     },
 
     "policy": {
