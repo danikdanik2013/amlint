@@ -64,8 +64,9 @@ def test_why_agrees_with_alertmanager(alertmanager_binary, workdir):
         deadline = time.monotonic() + 10
         while True:  # Alertmanager knows which groups are muted once it was due to send them
             groups = am.groups()
-            if all(a["status"]["mutedBy"] for g in groups for a in g["alerts"]
-                   if g["receiver"]["name"] in ("muted", "inactive")):
+            there = [(g["receiver"]["name"], a) for g in groups for a in g["alerts"]]
+            if len(there) == 14 and all(a["status"]["mutedBy"] for name, a in there
+                                        if name in ("muted", "inactive")):
                 break
             assert time.monotonic() < deadline, groups
             time.sleep(0.2)

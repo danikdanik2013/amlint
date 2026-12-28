@@ -461,6 +461,68 @@ function renderRoute(res) {
   });
 }
 
+// ---------------------------------------------------------------- the message in Slack
+
+const SPAN_TAGS = { bold: "strong", italic: "em", strike: "s", code: "code", pre: "code",
+                    mention: "strong" };
+
+// The config can come from a share link, so only web addresses become links, and images
+// aren't loaded.
+const webLink = (url, ...text) => (/^https?:\/\//i.test(url || "")
+  ? h("a", { href: url, target: "_blank", rel: "noopener noreferrer" }, text) : text);
+
+const slackText = (spans) => spans.map((s) =>
+  webLink(s.url, s.style.reduce((inner, name) => h(SPAN_TAGS[name], {}, inner), s.text)));
+
+function slackMessage(m) {
+  const { payload, shown } = m;
+  const body = payload.attachments[0];
+  const line = (name, content) => (content && content.length
+    ? h("div", { class: `amp-slack__${name}` }, content) : null);
+  return h("div", { class: "amp-slack" },
+    h("div", { class: "amp-slack__sender" }, h("strong", {}, payload.username || ""),
+      payload.channel ? h("span", { class: "amp-muted" }, ` in ${payload.channel}`) : null),
+    line("text", slackText(shown.message)),
+    line("text", slackText(shown.pretext)),
+    h("div", { class: "amp-slack__body", style: `border-left-color: ${shown.bar}` },
+      line("title", body.title ? [webLink(body.title_link, h("strong", {}, body.title))] : null),
+      line("text", slackText(shown.text)),
+      shown.fields.length ? h("div", { class: "amp-slack__fields" }, shown.fields.map((f) =>
+        h("div", { class: f.short ? "" : "amp-slack__wide" },
+          h("strong", {}, f.title), line("text", slackText(f.value))))) : null,
+      (body.actions || []).length ? h("div", { class: "amp-chips" }, body.actions.map((a) =>
+        h("span", { class: "amp-chip" }, webLink(a.url, a.text || "")))) : null,
+      ["image_url", "thumb_url"].filter((k) => body[k]).map((k) =>
+        h("div", { class: "amp-muted" }, `${k}: `, webLink(body[k], body[k]))),
+      line("footer", slackText(shown.footer))));
+}
+
+function renderPreview(res) {
+  const out = $("amp-preview");
+  out.replaceChildren();
+  if (!res || !res.data) {
+    // the reason is mostly the one the route already gives
+    if (res && /annotation|Cannot show/i.test(res.stderr)) {
+      out.append(errorBox("No Slack preview.", res.stderr, editor));
+    }
+    return;
+  }
+  for (const m of res.data.messages) {
+    out.append(
+      h("h3", { class: "amp-subhead" }, `Slack message of ${m.receiver} `,
+        lineButton(editor, m.line, m.column)),
+      m.sent ? slackMessage(m) : h("p", { class: "amp-muted" }, "Not sent."),
+      m.failed ? h("div", { class: "amp-verdict amp-verdict--error" },
+        h("strong", {}, `${m.failed.field} fails: `), m.failed.error,
+        h("div", { class: "amp-muted" }, "Alertmanager still sends the message, with this field " +
+          "cut off there and the ones after it empty.")) : null,
+      h("ul", { class: "amp-notes" },
+        Object.entries(m.cannot_run).map(([field, why]) =>
+          h("li", {}, `${field} isn't shown: amlint can't run ${why}`)),
+        m.notes.map((note) => h("li", {}, note))));
+  }
+}
+
 // ---------------------------------------------------------------- diff
 
 function renderDiff(res) {
@@ -519,6 +581,7 @@ function tryLabels(labels) {
   $("amp-labels").value = Object.entries(labels).map(([k, v]) =>
     /[\s,"]/.test(v) || v === "" ? `${k}="${v.replace(/["\\]/g, "\\$&")}"` : `${k}=${v}`).join(" ");
   $("amp-firing").value = "";
+  $("amp-annotations").value = "";
   selectTab("route");
 }
 
@@ -556,14 +619,19 @@ function scheduleRoute(ms) {
     if (!labels.trim() && !firing.trim()) {
       $("amp-route-result").replaceChildren(h("p", { class: "amp-muted" },
         "Type some labels, as label=value pairs, to see where the alert goes."));
+      renderPreview(null);
       state.matched = new Set();
       renderTree();
       return;
     }
-    const res = await call("route", editor.getValue(), labels, firing);
+    const [res, preview] = await Promise.all([
+      call("route", editor.getValue(), labels, firing),
+      call("preview", editor.getValue(), labels, $("amp-annotations").value),
+    ]);
     if (stale()) return;
     state.matched = new Set((res.data?.routes || []).flatMap((m) => m.path));
     renderRoute(res);
+    renderPreview(preview);
     renderTree();
   }, ms);
 }
@@ -586,7 +654,7 @@ function onConfigChange() {
 // ---------------------------------------------------------------- examples and sharing
 
 function load({ config = "", rules: ruleText = "", before: beforeText = "", labels = "",
-                firing = "", tab } = {}) {
+                firing = "", annotations = "", tab } = {}) {
   state.loaded = config;
   editor.setValue(config);
   rules.setValue(ruleText);
@@ -594,6 +662,7 @@ function load({ config = "", rules: ruleText = "", before: beforeText = "", labe
   before.setValue(beforeText || config);
   $("amp-labels").value = labels;
   $("amp-firing").value = firing;
+  $("amp-annotations").value = annotations;
   state.matched = new Set();
   if (tab && TABS.includes(tab)) selectTab(tab);
   scheduleRoute(0);
@@ -633,7 +702,7 @@ async function decodeShare(hash) {
   if (m[1] === "z") bytes = await pipe(bytes, new DecompressionStream("deflate-raw"));
   const d = JSON.parse(new TextDecoder().decode(bytes));
   return { config: d.c || "", rules: d.r || "", before: d.b || "", labels: d.l || "",
-           firing: d.f || "", tab: d.t };
+           firing: d.f || "", annotations: d.a || "", tab: d.t };
 }
 
 function shareData() {
@@ -642,6 +711,7 @@ function shareData() {
   if (before.getValue().trim() && before.getValue() !== data.c) data.b = before.getValue();
   if ($("amp-labels").value.trim()) data.l = $("amp-labels").value;
   if ($("amp-firing").value.trim()) data.f = $("amp-firing").value;
+  if ($("amp-annotations").value.trim()) data.a = $("amp-annotations").value;
   if (state.tab !== "findings") data.t = state.tab;
   return data;
 }
@@ -734,7 +804,7 @@ $("amp-example").addEventListener("change", (event) => {
 });
 
 $("amp-before-copy").addEventListener("click", () => before.setValue(editor.getValue()));
-for (const id of ["amp-labels", "amp-firing"]) $(id).addEventListener("input", () => scheduleRoute());
+for (const id of ["amp-labels", "amp-firing", "amp-annotations"]) $(id).addEventListener("input", () => scheduleRoute());
 
 // ---------------------------------------------------------------- start
 

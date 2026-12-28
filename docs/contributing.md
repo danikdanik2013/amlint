@@ -21,12 +21,13 @@ CI runs these on Python 3.9 to 3.15:
 
 ```bash
 ruff check amlint/
-pytest test_linter.py test_formats.py test_lsp.py test_replay.py -v
+pytest test_linter.py test_formats.py test_lsp.py test_replay.py test_preview.py -v
 ```
 
 - `test_linter.py` covers the checks and the CLI.
 - `test_formats.py` covers the input formats on the [Kubernetes & Mimir](kubernetes.md) page.
 - `test_replay.py` covers `amlint replay`, with a fake Prometheus on localhost.
+- `test_preview.py` covers `amlint preview` and the Go templates it runs.
 - Add `--cov=amlint` for coverage.
 
 ## Add a check { #how-to-add-a-new-check }
@@ -106,7 +107,7 @@ section by that heading.
 
 - One check or one fix per pull request is easiest to review.
 - Include a test that fails without your change and passes with it.
-- `ruff check amlint/` and `pytest test_linter.py test_formats.py test_lsp.py test_replay.py` pass.
+- `ruff check amlint/` and `pytest test_linter.py test_formats.py test_lsp.py test_replay.py test_preview.py` pass.
 - For a new check, add its docs (step 5 above).
 - Add a line to `CHANGELOG.md` under `## [Unreleased]`.
 - If you changed the docs, `mkdocs build --strict` passes (`pip install mkdocs-material`).
@@ -134,6 +135,7 @@ The script downloads an Alertmanager release (0.35.1 by default) into
 | `test_notifications.py` | alerts that fire and resolve over 16 seconds, on a running `alertmanager` with timings of a second or so: every notification a webhook receiver gets with the ones amlint simulates |
 | `test_live.py` | each generated config with what a running `alertmanager` returns after loading it: `amlint diff` shows no change, and `amlint check` finds nothing new |
 | `test_why.py` | what `amlint why` says holds each alert back with the groups of a running `alertmanager`, for silences, inhibitions and time intervals together |
+| `test_slack.py` | about 2,300 template expressions with `amtool template render`, and the Slack messages amlint shows with the ones a running `alertmanager` posts to a fake Slack, byte for byte |
 
 Settings, as environment variables:
 
@@ -161,7 +163,8 @@ AMLINT_DIFF_SEED=7 AMLINT_DIFF_EXAMPLES=2000 scripts/differential.sh -x   # expl
 Alertmanager releases and the newest, on pull requests and pushes to `main` that touch
 `amlint/routing.py`, `linter.py`, `goyaml.py`, `formats.py`, `explains.py`,
 `timeintervals.py`, `notifications.py`, `replay.py`, `live.py`, `why.py`, `values.py`,
-`keys.py`, `templates.py`, `target.py` or the differential tests.
+`keys.py`, `templates.py`, `target.py`, `preview.py`, `gorender.py`, `govalues.py`, `gotime.py`,
+`gotemplate.py` or the differential tests.
 It also runs weekly with a fresh seed and more examples, and you can start it by hand with a seed of
 your choice.
 

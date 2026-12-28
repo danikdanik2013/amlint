@@ -8,6 +8,8 @@ findings as you type.
   config get no diagnostics: a plain document needs `route:` or `receivers:` at the top.
 - Hover on a route: its matchers, receiver, grouping and timings with where each comes
   from, and an alert that reaches it, from the routing simulation behind `amlint route`.
+- Hover on an entry of slack_configs: the message it sends for such an alert, from the code
+  behind `amlint preview`, with the open template files as in the editor.
 - Quick fixes: disable a finding with an `# amlint: disable=<code>` comment on its line, or
   `# amlint: disable-file=<code>` at the top of the file.
 - Template files (.tmpl): the template findings of each config that loads the file, at
@@ -42,6 +44,7 @@ from .fixes import FIXABLE, fix_edits
 from .formats import FormatError, Loaded, apply_locations, load_input
 from .linter import ERROR, INFO, WARN, _dict_items, _matchers, _scalar, _walk_routes, lint
 from .policies import parse_policies
+from .preview import PreviewError, Templates, sample, spans
 from .routing import GROUP_BY_ALL, RouteOpts, Router, RoutingError, probe_label_sets
 from .rules import CONFIG_SOURCE, RulesError, load_rules, project_rule_patterns, rule_files
 from .source import _COMMENT_RE, _DIRECTIVE_RE
@@ -535,6 +538,20 @@ class _Analysis:
         seen.add((line, col))
         return line, col, self._block_end(line, col)
 
+    def slack_at(self, line: int) -> Optional[Tuple[str, int, dict]]:
+        """(receiver, index, entry) of the slack_configs entry whose block holds `line`, or
+        which starts there as `[{...}]`."""
+        seen: set = set()
+        for i, receiver in _dict_items(self.loaded.cfg.get("receivers")):
+            for j, entry in _dict_items(receiver.get("slack_configs")):
+                where = f"receivers[{i}].slack_configs[{j}]"
+                first, col = self.loaded.locate(where)
+                block = self.item_block(where, seen)
+                if (block and block[0] <= line <= block[2]
+                        or first - 1 == line and self.lines[line][col - 1:col] == "{"):
+                    return _scalar(receiver.get("name")), j, entry
+        return None
+
     def route_at(self, line: int) -> Optional[Tuple[str, dict]]:
         """The innermost route whose block holds `line`."""
         found = None
@@ -688,6 +705,90 @@ def _route_hover(analysis: _Analysis, path: str, node: dict) -> str:
 
 # LSP SymbolKind values
 _NAMESPACE, _PACKAGE, _CONSTANT, _OBJECT, _EVENT = 3, 4, 14, 19, 24
+
+
+def _slack_line(text: str, formatted: bool = True) -> str:
+    """Slack's text as Markdown."""
+    out = []
+    for span in spans(text, formatted):
+        for i, piece in enumerate(span.text.split("\n")):
+            if i:
+                out.append("  \n")
+            inside = piece.strip()
+            if not inside:
+                out.append(piece)
+                continue
+            before, after = piece[:len(piece) - len(piece.lstrip())], piece[len(piece.rstrip()):]
+            if {"code", "pre"} & set(span.style):
+                inside = _code(inside)
+            else:
+                inside = _MARKDOWN.sub(r"\\\g<0>", inside)
+                for style, mark in (("bold", "**"), ("mention", "**"), ("italic", "*"),
+                                    ("strike", "~~")):
+                    if style in span.style:
+                        inside = mark + inside + mark
+            if _WEB_LINK.match(span.url):
+                inside = f"[{inside}](<{span.url}>)"
+            out.append(before + inside + after)
+    return "".join(out)
+
+
+_WEB_LINK = re.compile(r"https?://[^\s<>]+$")
+_MARKDOWN = re.compile(r"[\\`*_{}\[\]()#+\-.!|<>~&]")
+
+
+def _slack_hover(analysis: _Analysis, receiver: str, index: int, entry: dict,
+                 templates: Templates) -> str:
+    """The message a slack_configs entry sends for an alert that reaches it."""
+    router = analysis.router()
+    labels, match = {"alertname": "ExampleAlert"}, None
+    if not isinstance(router, str):
+        ends = [end for path, end in analysis.probes().ends.items()
+                if router.opts(path).receiver == receiver]
+        if ends:
+            # named like an alert, if it still gets there
+            found = min(ends, key=lambda end: end[0])[1]
+            for labels in ({**labels, **found}, found):
+                match = next((m for m in router.match(labels) if m.receiver == receiver), None)
+                if match:
+                    break
+    msg = sample(analysis.loaded.cfg, entry, receiver, index, match, labels, templates)
+    channel = msg.payload.get("channel")
+    out = ["**Slack message**" + (f" to {_code(channel)}" if channel else "") + " · amlint", ""]
+    out.append(f"For {_labels_text(labels)}"
+               + ("" if match else ", though no route seems to lead to this receiver")
+               + (". \u2039name\u203a stands for a label or an annotation it doesn't have."
+                  if "\u2039" in json.dumps(msg.payload, ensure_ascii=False) else "."))
+    body = msg.payload["attachments"][0]
+    marked = body["mrkdwn_in"]
+    parts = [f"**{_slack_line(msg.payload.get('username', ''), False)}**"
+             if msg.payload.get("username") else "",
+             _slack_line(msg.payload.get("text", "")),
+             _slack_line(body.get("pretext", ""), "pretext" in marked)]
+    if body.get("title"):
+        title = f"**{_MARKDOWN.sub(_ESCAPED, body['title'].strip())}**"
+        link = body.get("title_link", "")
+        parts.append(f"[{title}](<{link}>)" if _WEB_LINK.match(link) else title)
+    parts.append(_slack_line(body["text"], "text" in marked))
+    for item in body.get("fields", ()):
+        parts.append(f"{_slack_line(item.get('title', ''), False)}  \n"
+                     f"{_slack_line(item.get('value', ''), 'fields' in marked)}")
+    parts.append(" ".join(_code(f"[ {a.get('text', '')} ]") for a in body.get("actions", ())))
+    parts += [f"{key}: {_code(body[key])}" for key in ("image_url", "thumb_url") if body.get(key)]
+    parts.append(_slack_line(body["footer"], False))
+    shown = "\n\n".join(p.strip() for p in parts if p.strip())
+    out += ["", "---", "", shown or "(empty)", "", "---"]
+    if msg.failed:
+        out += ["", f"**{_code(msg.failed[0])} fails:** {_MARKDOWN.sub(_ESCAPED, msg.failed[1])}. "
+                    f"Alertmanager still sends the message, with this field cut off there and the "
+                    f"ones after it empty."]
+    out += ["", *(f"- {_code(name)} isn't shown: amlint can't run {_MARKDOWN.sub(_ESCAPED, why)}"
+                  for name, why in msg.cannot.items()),
+            *(f"- {_MARKDOWN.sub(_ESCAPED, note)}" for note in msg.notes)]
+    return "\n".join(out).rstrip("-\n ")
+
+
+_ESCAPED = r"\\\g<0>"
 
 
 def _route_name(path: str, node: dict) -> str:
@@ -1295,9 +1396,25 @@ class Server:
         if analysis.loaded is None or not 0 <= line < len(analysis.lines):
             return None
         found = analysis.route_at(line)
-        if found is None:
-            return None
-        return {"contents": {"kind": "markdown", "value": _route_hover(analysis, *found)}}
+        if found is not None:
+            text = _route_hover(analysis, *found)
+        else:
+            slack = analysis.slack_at(line) if analysis.loaded.format != "grafana" else None
+            if slack is None:
+                return None
+            text = self._slack(doc, analysis.loaded, analysis, *slack)
+        return {"contents": {"kind": "markdown", "value": text}}
+
+    def _slack(self, doc: _Document, loaded: Loaded, analysis: _Analysis, *entry) -> str:
+        basedir = os.path.dirname(doc.path) if doc.path and loaded.templates is None else None
+        files = loaded.cfg.get("templates")
+        try:
+            templates = Templates(
+                template_sources(loaded.cfg, basedir, loaded.templates, self._open_templates()),
+                files if isinstance(files, list) else ())
+        except PreviewError as e:
+            return f"**Slack message** · amlint\n\n{_MARKDOWN.sub(_ESCAPED, str(e))}"
+        return _slack_hover(analysis, *entry, templates)
 
     def _code_action(self, params: dict) -> List[dict]:
         uri = params["textDocument"]["uri"]

@@ -25,6 +25,12 @@ amlint lsp --help    # check that the command is there
   a parent, or Alertmanager's default. It also shows an example alert that ends on the route
   and the receivers it goes to, from the same simulation as
   [`amlint route`](usage.md#route).
+- **Hover on an entry of `slack_configs`**: the message it sends, for an example alert that
+  reaches the receiver. It uses the config and the template files as they are in the editor, so
+  you see a change to a `.tmpl` file before you save it. `‹summary›` stands for an annotation or
+  a label that the example alert doesn't have. If a template fails, the hover says where, and
+  shows what Slack would still get. In the terminal, [`amlint preview`](usage.md#preview) does
+  the same for an alert you choose. Needs amlint 0.9.
 - **Quick fixes** that change the config: a misspelled receiver or time interval
   (`undefined-receiver`, `undefined-time-interval`) offers "Change 'db-pagr' to 'db-pager'"
   for the closest names, `useless-continue` offers to remove the `continue: true` line, and

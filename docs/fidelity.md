@@ -29,6 +29,7 @@ What this means for you:
 - Where amlint can't reproduce Alertmanager exactly, such as Unicode classes in regexes
   (`\pL`), `route` and `test` exit 2 and tell you to use `amtool config routes test`. They
   never guess.
+- `amlint preview` shows the request that your Alertmanager would post to Slack.
 - The exceptions are listed under [Known differences](#known-differences).
 
 ## What is compared
@@ -41,6 +42,8 @@ What this means for you:
 | **Notifications** | every notification amlint simulates: when it is sent, to which integration, for which group, and the firing and resolved alerts in it | the notifications a webhook receiver gets from a running `alertmanager` while alerts fire and resolve |
 | **A [running config](usage.md#running)** | `amlint diff` shows no change between a file and the Alertmanager that loaded it, and `amlint check` finds nothing there that it doesn't find in the file | the config from `GET /api/v2/status`, after each generated file is loaded |
 | **[`amlint why`](usage.md#why)** | what holds each alert back from each receiver | `mutedBy`, `silencedBy` and `inhibitedBy` from `GET /api/v2/alerts/groups`, for one config with every combination |
+| **[Templates](usage.md#preview)** | the text of about 2,300 expressions, with every function, loops, times, `printf` and errors | `amtool template render` with the same alerts |
+| **[Slack messages](usage.md#preview)** | the `payload` of `amlint preview --format json`, for 15 receivers that also have templates that fail | the requests a running `alertmanager` posts to a fake Slack, for firing and resolved alerts |
 | **`send_resolved` defaults** | whether each kind of integration sends resolved alerts | the loaded config from `GET /api/v2/status` |
 
 The inhibition test also compares each alert's receivers from the API, which is a second,
@@ -112,6 +115,9 @@ skipped silently.
   negated POSIX classes (`[[:^alpha:]]`) the way Go does. For these, `amlint route` and
   `amlint test` exit 2 and point you to `amtool config routes test`. `amlint check` still
   accepts them as valid regexes.
+- **Templates amlint declines.** `amlint preview` doesn't run `toDate`, `call`, complex numbers,
+  `printf` with `%[1]d` or `%#v`, a template that prints the whole notification (`{{ . }}`), or a
+  regex from the point above. It says so and leaves out the field.
 - **Settings inside a receiver.** Alertmanager refuses a value of the wrong type anywhere. amlint
   reports them in routes, receivers, inhibit rules and time intervals
   ([`bad-value`](checks/routing.md#bad-value)), but not for each setting inside a receiver, such as

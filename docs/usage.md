@@ -14,6 +14,7 @@ amlint diff main.yml alertmanager.yml                        # what does this ch
 amlint replay main.yml alertmanager.yml --prometheus http://prometheus:9090   # and for the alerts that really fired?
 amlint diff http://alertmanager:9093 alertmanager.yml        # is this what Alertmanager runs?
 amlint why http://alertmanager:9093 alertname=DiskFull       # this alert fires, so why no page?
+amlint preview alertmanager.yml alertname=DiskFull           # what does its Slack message look like?
 ```
 
 | Command | Use it to |
@@ -25,6 +26,7 @@ amlint why http://alertmanager:9093 alertname=DiskFull       # this alert fires,
 | [`diff`](#diff) | compare two configs: new and fixed findings, and alerts that now go elsewhere |
 | [`replay`](#replay) | see which alerts that really fired would reach other receivers under a new config |
 | [`why`](#why) | see what keeps an alert that fires now from its receivers |
+| [`preview`](#preview) | see the Slack message an alert sends, before it is sent |
 | [`fix`](#fix) | rewrite deprecated syntax (`match:`, `source_match:`, ...) in place |
 | [`list`](#list), [`explain`](#explain) | see every check, or read about one |
 | [`init`](#init) | print a minimal valid config to start from |
@@ -1210,6 +1212,78 @@ another value than you think:
   `notified` receivers, and how many `similar` alerts have the same answer. `--receiver` adds
   `not_routed`. With no such alert, `closest` has the ones that come near.
 
+## See the message in Slack { #preview }
+
+A typo in a template doesn't stop Alertmanager. It sends a message with half of it missing, and you
+notice during an incident. `preview` runs your templates and shows the message in the terminal.
+Nothing is sent:
+
+```bash
+amlint preview alertmanager.yml alertname=DiskFull instance=db-1 cluster=eu severity=critical \
+  --annotation 'summary=Disk is 95% full'
+```
+
+```text
+  db-slack  slack_configs[0] at alertmanager.yml:8  ·  route
+
+  Alertmanager  in #db-alerts
+  ┃ FIRING: DiskFull in
+  ┃ http://localhost:9093/#/alerts?receiver=db-slack
+  ┃ Disk is 95% full on db-1, see the <|runbook>
+  ┃ Severity: critical
+
+  ℹ annotations the alert doesn't have are empty: runbook_url. Set one with --annotation runbook_url='…'
+  ℹ empty in .GroupLabels, as the route doesn't group by it: cluster
+```
+
+The title ends in "in", because it uses `.GroupLabels.cluster` and the route groups only by
+`alertname`. The alert has the label, so `.CommonLabels.cluster` works.
+
+**A template that fails.** `{{ .Label.severity }}` instead of `.Labels` ends the text there. Every
+field that Alertmanager renders after it is empty too, often the color, the sender and the channel,
+and the message still goes out. `preview` shows that message, names the field and exits `1`, so it
+also works in CI.
+
+**With real alerts.** Take the ones that fire now, annotations included:
+
+```bash
+amtool alert query -o json --alertmanager.url=http://alertmanager:9093 > alerts.json
+amlint preview alertmanager.yml --alerts alerts.json
+```
+
+They are routed and grouped as Alertmanager does it, so you also see how a message with 20 alerts
+looks. Labels before `--alerts` choose some of them:
+`amlint preview alertmanager.yml team=db --alerts alerts.json`.
+
+**In your editor and the browser.** [Hover an entry of `slack_configs`](editors.md) to see its
+message while you write it. The [playground](playground/index.md) shows it under **Route an alert**.
+
+**Options**
+
+| Flag | What it does |
+|------|--------------|
+| `--annotation NAME=VALUE` | An annotation of the alert. Can be repeated |
+| `--alerts FILE` | Read the alerts from JSON: `amtool alert query -o json`, `/api/v2/alerts`, or the body of a webhook notification. `-` is stdin |
+| `--resolved` | Show the message when the alerts resolve. Without `send_resolved: true` there is none |
+| `--receiver NAME` | Only the messages of this receiver |
+| `--templates GLOB` | Use these template files instead of the ones in the config, for example when the config has the paths of a server. Can be repeated |
+| `--external-url URL` | Alertmanager's `--web.external-url`, for the links. The default is `http://localhost:9093` |
+| `--format json` | JSON output, with the request that Alertmanager posts to Slack as `payload` |
+
+**Good to know**
+
+- Only Slack has a preview. For other receivers, `preview` says which integrations are notified.
+- The text is what Alertmanager sends. CI [compares it](fidelity.md) with a real one. How Slack draws
+  it is an approximation: emoji names stay as they are, and images are shown as links.
+- It is the first notification of the group. An alert from the command line started 5 minutes ago.
+- Times are in UTC, as in Alertmanager's Docker image, unless the template uses `tz`.
+- `preview` doesn't look at silences, inhibitions and time intervals. For these there are
+  [`route`](#route) and [`why`](#why).
+- For a few rare things, such as `toDate` or `printf "%[1]d"`, amlint says that it can't run them
+  and leaves out the field. It doesn't guess.
+- The config can also be the address of [a running Alertmanager](#running). Its template files are
+  on the server, so give amlint a copy with `--templates`.
+
 ## Replay the alerts that really fired { #replay }
 
 `diff` shows which alerts *could* go somewhere else. `replay` shows which ones *would have*:
@@ -1542,6 +1616,7 @@ use `--exit-zero` instead.
 | `test` | Every case passes and coverage meets `--fail-under` | A case fails or has an unknown key, or coverage is below `--fail-under` | Input can't be read, the config can't be simulated, or the tests file isn't a list of cases |
 | `route` | The alert was routed, delivered or not | — | Input can't be read, the config can't be simulated, or a label isn't `label=value` |
 | `why` | The alert fires, notified or not | No alert with these labels fires | Alertmanager can't be read, its config can't be simulated, a label isn't `label=value`, or there is no such receiver |
+| `preview` | The messages are shown, or the alert reaches no Slack receiver | A template of a message fails | Input can't be read, the config can't be simulated, a template file doesn't parse, or there is no such receiver |
 | `tree` | Always, findings or not | — | No root route, or input can't be read |
 | `fix` | Done, or with `--diff`, nothing to change | With `--diff`: something to change | Input can't be read |
 
@@ -1745,6 +1820,8 @@ type, on the lines `amlint check` reports. You don't run it yourself.
 - **Hover on a route** shows its matchers, receiver, `group_by` and timings, where each
   value comes from, and an example alert that ends there. It is the same simulation as
   [`route`](#route).
+- **Hover on an entry of `slack_configs`** shows the message it sends, with your unsaved changes in
+  the config and the template files. It is the same as [`preview`](#preview) for an example alert.
 - **Quick fixes** rewrite deprecated syntax the way [`fix`](#fix) does, or add
   `# amlint: disable=<code>` to the line, or `# amlint: disable-file=<code>` to the top of the
   file.

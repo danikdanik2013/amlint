@@ -47,6 +47,7 @@ fix a finding, run `amlint explain <check>`, for example `amlint explain unreach
 | See what a change does to routing | `amlint diff old.yml new.yml` | [Usage](usage.md) |
 | See whether Alertmanager runs the config in your repository | `amlint diff http://alertmanager:9093 alertmanager.yml` | [Usage](usage.md#running) |
 | See why an alert that fires pages nobody | `amlint why http://alertmanager:9093 alertname=DiskFull` | [Usage](usage.md#why) |
+| See the Slack message an alert sends | `amlint preview alertmanager.yml alertname=DiskFull` | [Usage](usage.md#preview) |
 | Catch routes for alerts that don't exist | `amlint check … --rules 'rules/*.yml'` | [Prometheus rules](checks/rules.md) |
 | Check for the Alertmanager you run, not the newest | `amlint check … --alertmanager-version 0.32` | [Usage](usage.md#alertmanager-version) |
 | Make sure every critical alert pages somebody | `amlint check …` with `policies:` in `.amlint.yml` | [Usage](usage.md#policies) |

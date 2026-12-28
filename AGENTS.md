@@ -19,16 +19,19 @@ newer syntax or add dependencies casually.
 
 | Path | What lives there |
 |---|---|
-| `amlint/cli.py` | argparse CLI: `check`, `diff`, `replay`, `tree`, `route`, `why`, `test`, `init`, `list`, `explain`, `lsp`, and the output formats |
+| `amlint/cli.py` | argparse CLI: `check`, `diff`, `replay`, `tree`, `route`, `why`, `preview`, `test`, `init`, `list`, `explain`, `lsp`, and the output formats |
 | `amlint/linter.py` | every check (`check_*` functions) and `lint()`, which runs them |
 | `amlint/explains.py` | `amlint explain` text per check code, `ALSO_CAUGHT_BY_AMTOOL`, and each check's docs page (`_DOCS_PAGES`) |
-| `amlint/lsp.py` | `amlint lsp`: the language server (diagnostics, hover on routes, quick fixes), standard library only |
+| `amlint/lsp.py` | `amlint lsp`: the language server (diagnostics, hover on routes and Slack messages, quick fixes), standard library only |
 | `amlint/routing.py` | the Alertmanager routing and inhibition simulation behind `route`, `test` and `diff` |
 | `amlint/history.py`, `amlint/replay.py` | `amlint replay`: the alerts that fired, from Prometheus' HTTP API or an exported file, and who gets each under two configs |
 | `amlint/markdown.py`, `amlint/replay_markdown.py` | `--format markdown` of `diff` and `replay`, the reports for a PR comment |
 | `amlint/reports.py` | the reports for CI servers: `check --format gitlab` and `test --format junit` |
 | `amlint/live.py` | the API of a running Alertmanager: the config it has loaded, when a command gets its address in place of a file, and the alerts that fire |
 | `amlint/why.py` | `amlint why`: what keeps the alerts of a running Alertmanager from their receivers |
+| `amlint/preview.py` | `amlint preview`: the Slack messages some alerts send, rendered as Alertmanager's notifier does, and Slack's formatting |
+| `amlint/gorender.py` | runs Go templates (text/template/exec.go) with Alertmanager's functions and its own templates for Slack; `CannotRun` for what it leaves out |
+| `amlint/govalues.py`, `amlint/gotime.py` | the values templates work on, printed as Go prints them (fmt, encoding/json, strconv), and Go's times and durations |
 | `amlint/httpconfig.py` | requests to Prometheus and Alertmanager and their login: `--header`, and the `--http-config` file, read the way amtool and promtool read it |
 | `amlint/notifications.py` | grouping, timings and the notification log, simulated over time: who gets each alert in `replay`, when, and the notification counts |
 | `amlint/implication.py` | matcher implication for `shadowed-route` and `inhibition.py` |
@@ -45,7 +48,7 @@ newer syntax or add dependencies casually.
 | `amlint/fixes.py` | `amlint fix` and the editor's rewrites, checked by reading the result back |
 | `amlint/source.py` | maps findings to `file:line:col`; inline `# amlint: disable=` comments |
 | `amlint/goyaml.py` | YAML parsed the way Alertmanager (Go yaml.v2) parses it |
-| `test_linter.py`, `test_formats.py`, `test_lsp.py`, `test_replay.py` | the main test suites; `test_lsp.py` drives `amlint lsp` over stdio, `test_replay.py` runs a fake Prometheus on localhost |
+| `test_linter.py`, `test_formats.py`, `test_lsp.py`, `test_replay.py`, `test_preview.py` | the main test suites; `test_lsp.py` drives `amlint lsp` over stdio, `test_replay.py` runs a fake Prometheus on localhost |
 | `tests/differential/` | tests against a real `amtool` and `alertmanager` (`scripts/differential.sh`) |
 | `docs/` | MkDocs site; `docs/checks/*.md` documents every check |
 | `playground/`, `docs/playground/` | browser playground (Pyodide) |
@@ -58,7 +61,7 @@ newer syntax or add dependencies casually.
 
 ```bash
 pip install -e ".[dev]"
-pytest test_linter.py test_formats.py test_lsp.py test_replay.py -q    # what CI runs
+pytest test_linter.py test_formats.py test_lsp.py test_replay.py test_preview.py -q    # what CI runs
 ruff check .                                # lint; line length 100
 scripts/differential.sh                     # optional: compare with real Alertmanager
 ```

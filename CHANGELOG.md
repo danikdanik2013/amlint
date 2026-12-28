@@ -81,6 +81,15 @@
   fires: a silence and who made it, an inhibition and the alert behind it, a time interval, a
   receiver without integrations, or a group that isn't due yet. `--receiver db-pager` explains why
   the alert doesn't go there: the matcher that fails, or the route that takes it first.
+- `amlint preview alertmanager.yml alertname=DiskFull` shows
+  [the Slack message](https://danikdanik2013.github.io/amlint/usage/#preview) an alert sends, before it
+  is sent. It runs your Go templates with the labels and annotations you give, or with real alerts
+  from a file. It names a template that fails and shows what Slack would still get, and says why a
+  part is empty, such as a `.GroupLabels` the route doesn't group by. The texts are compared with
+  a real Alertmanager.
+- In VS Code and other editors, hover an entry of `slack_configs` to see its message, with your
+  unsaved changes to the config and the `.tmpl` files. The playground shows it under **Route an
+  alert**.
 
 ### Changed
 - `amlint test` fails a case that has a key it doesn't know, with the line and the key you
@@ -89,6 +98,8 @@
   or turn a remark such as `description:` into a YAML comment.
 
 ### Fixed
+- A number that Go can't read, such as `08`, in a template wasn't reported, although Alertmanager
+  refuses to load the template file.
 - An empty label name in the `labels:` of a route, which Alertmanager refuses, wasn't reported.
 - Values of the `prometheus` Helm chart were merged over the defaults of kube-prometheus-stack, so
   amlint reported an undefined `null` receiver that this chart doesn't have.

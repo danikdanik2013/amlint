@@ -17,6 +17,17 @@ const CANARY = "amlint-smoke-canary-7f3c";
 const fixture = (await readFile(new URL("../broken.yml", import.meta.url), "utf8")) +
   `\n# ${CANARY}\n`;
 
+const slack = `
+route: {receiver: a}
+receivers:
+  - name: a
+    slack_configs:
+      - channel: '#ops'
+        text: '{{ .CommonAnnotations.summary }}'
+        message_text: '{{ .Nope }}'
+        actions: [{type: button, text: Open, url: '{{ .CommonAnnotations.link }}'}]
+`;
+
 const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL || undefined });
 const context = await browser.newContext();
 const problems = [];
@@ -90,6 +101,17 @@ try {
     await page.fill("#amp-firing", "");
     await result.locator(".amp-verdict", contains("Delivered to team-db-pager, team-db-slack"))
       .waitFor();
+  });
+
+  await step("the alert's message in Slack, with its annotations", async () => {
+    await page.evaluate((text) => window.amlintPlayground.setConfig(text), slack);
+    await page.fill("#amp-labels", "alertname=DiskFull");
+    await page.fill("#amp-annotations", "summary=Disk is *95%* full\nlink=javascript:alert(1)");
+    const message = page.locator("#amp-preview .amp-slack", contains("(DiskFull)"));
+    await message.locator(".amp-slack__text strong", contains("95%")).waitFor({ timeout: 30_000 });
+    await message.locator(".amp-chip", contains("Open")).waitFor();
+    if (await message.locator(".amp-chip a").count()) throw new Error("a link that isn't http");
+    await page.locator("#amp-preview .amp-verdict--error", contains("message_text fails")).waitFor();
   });
 
   await step("diff shows the routing change", async () => {
