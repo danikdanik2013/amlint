@@ -28,6 +28,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import (
+    Collection,
     Dict,
     FrozenSet,
     Iterable,
@@ -49,6 +50,7 @@ except ImportError:  # pragma: no cover - Python < 3.11
 
 from .linter import (
     _TIMING_DEFAULTS,
+    Matcher,
     _bad_match_labels,
     _dict_items,
     _go_regex_to_python,
@@ -490,17 +492,18 @@ def _regex_examples(regex: Pattern) -> List[str]:
     return list(dict.fromkeys(s for s in _examples(parsed) if regex.fullmatch(s)))
 
 
-def _domains(routers: Sequence[Router]) -> Dict[str, List[Optional[str]]]:
-    """Candidate values per label; None (absent) first, since that keeps label sets small."""
+def _domains(routers: Sequence[Router],
+             more: Sequence[_Matcher] = ()) -> Dict[str, List[Optional[str]]]:
+    """Candidate values per label, from the matchers of the routes and `more`; None (absent)
+    first, since that keeps label sets small."""
     domains: Dict[str, List[Optional[str]]] = {}
-    for router in routers:
-        for conj, _ in router._paths():
-            for label, op, value in conj:
-                values = domains.setdefault(label, [None])
-                for v in [value] if isinstance(value, str) else _regex_examples(value):
-                    # an empty value is the same as the label being absent
-                    if v and v not in values:
-                        values.append(v)
+    for conj in itertools.chain([more], (c for r in routers for c, _ in r._paths())):
+        for label, op, value in conj:
+            values = domains.setdefault(label, [None])
+            for v in [value] if isinstance(value, str) else _regex_examples(value):
+                # an empty value is the same as the label being absent
+                if v and v not in values:
+                    values.append(v)
     return domains
 
 
@@ -598,6 +601,30 @@ def probe_label_sets(
     return out, False
 
 
+def receivers_of(router: Router, matchers: Iterable[Matcher]) -> List[str]:
+    """The receivers found for alerts that pass all of these matchers, trying each route with
+    values from its matchers and these. Empty if amlint can't evaluate one of them."""
+    target: List[_Matcher] = []
+    for label, op, value in matchers:
+        if op == "?":
+            return []
+        try:
+            target.append((label, op, compile_regex(value) if "~" in op else value))
+        except RoutingError:
+            return []
+    domains = _domains([router], target)
+    found: Dict[str, None] = {}
+    for above, route in router._paths():
+        labels = _reaching(above + target, domains)
+        if labels is not None:
+            stop = _stopping(above + target, route, domains, labels)
+            for alert in (stop, labels):
+                for m in router.match(alert) if alert is not None else ():
+                    if m.receiver:
+                        found[m.receiver] = None
+    return list(found)
+
+
 def _outcome(matches: List[RouteMatch]) -> tuple:
     return tuple(sorted(
         (m.receiver or "",) + tuple(getattr(m.opts, key) for key in _SETTINGS) for m in matches
@@ -617,6 +644,7 @@ class RoutingChange:
     old: List[RouteMatch]
     new: List[RouteMatch]
     similar: int = 0  # further label sets with exactly the same old → new change
+    lost: List[str] = field(default_factory=list)  # receivers that don't get it any more
 
     def differences(self) -> List[Dict[str, str]]:
         """What changed: the receivers, and settings of receivers both sides deliver to."""
@@ -647,10 +675,17 @@ class RoutingDiff:
     truncated: bool  # MAX_LABEL_SETS was hit, so some combinations were not tried
     changes: List[RoutingChange]
 
+    @property
+    def losing(self) -> int:
+        """How many of the changes take a receiver away."""
+        return sum(1 for c in self.changes if c.lost)
 
-def diff_routing(old: Router, new: Router, limit: int = MAX_LABEL_SETS) -> RoutingDiff:
+
+def diff_routing(old: Router, new: Router, limit: int = MAX_LABEL_SETS,
+                 notified: Optional[Collection[str]] = None) -> RoutingDiff:
     """Label sets routed differently by `new` than by `old`. Label sets with the same
-    old → new outcome are folded into one change, shown with the smallest label set."""
+    old → new outcome are folded into one change, shown with the smallest label set. An alert
+    can only lose the receivers in `notified`, those of the old config that notify somebody."""
     label_sets, truncated = probe_label_sets([old, new], limit)
     changes: Dict[tuple, RoutingChange] = {}
     for labels in label_sets:
@@ -660,7 +695,12 @@ def diff_routing(old: Router, new: Router, limit: int = MAX_LABEL_SETS) -> Routi
             continue
         change = changes.get(key)
         if change is None:
-            changes[key] = RoutingChange(labels, before, after)
+            kept = {m.receiver for m in after}
+            lost = dict.fromkeys(m.receiver for m in before
+                                 if m.receiver and m.receiver not in kept)
+            changes[key] = RoutingChange(labels, before, after,
+                                         lost=[r for r in lost
+                                               if notified is None or r in notified])
             continue
         change.similar += 1
         if (len(labels), sorted(labels.items())) < (

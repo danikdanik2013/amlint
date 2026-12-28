@@ -637,13 +637,15 @@ amlint diff main.yml alertmanager.yml
   2 routing changes  · 6 label sets checked
 ```
 
-`diff` exits `1` if the new config has any **new** finding, and `0` otherwise.
+`diff` exits `1` if the new config has any **new** finding, and `0` otherwise. Routing changes
+fail it only with [`--fail-on-lost`](#fail-on-lost).
 
 **Options**
 
 | Flag | What it does |
 |------|--------------|
 | `--format FORMAT` | `text` (default), `json`, or `markdown` ([PR comment](#markdown-report)) |
+| `--fail-on-lost` | Exit `1` also if an alert [loses a receiver](#fail-on-lost) |
 | `--no-routing` | Compare findings only; skip the routing comparison |
 | `--ignore CODE` | Skip these checks. Comma-separate the codes or repeat the flag |
 | `--only CODE` | Consider only these checks. Comma-separate the codes or repeat the flag |
@@ -651,8 +653,9 @@ amlint diff main.yml alertmanager.yml
 
 `--format json` gives the `added` and `fixed` findings (lines from the new file for `added`,
 the old one for `fixed`), the `unchanged` count, and a `routing` object: `checked`,
-`truncated` and `changes` (each with `labels`, `differences`, the full `old` / `new` routes
-and the number of `similar` label sets), or `skipped` with the reason.
+`truncated`, `changes` (each with `labels`, `differences`, the `lost` receivers, the full `old` /
+`new` routes and the number of `similar` label sets), `losing` (how many changes lose a receiver)
+and [`inhibition`](#diff-inhibition), or `skipped` with the reason.
 
 **Good to know**
 
@@ -674,7 +677,7 @@ with the same simulation as [`route`](#route), and lists the ones that come out 
 - Label sets with exactly the same change are folded into one, shown with the smallest label
   set.
 - Routing changes don't affect the exit code, since a PR that edits routing usually means
-  to.
+  to. [`--fail-on-lost`](#fail-on-lost) changes that.
 - If either config can't be simulated (see [`route`](#route)), the section says why, and the
   findings diff still runs.
 
@@ -685,6 +688,55 @@ with the same simulation as [`route`](#route), and lists the ones that come out 
     label set that reaches it and one that stops on it, then single-label variations of
     those, spread evenly over the routes and capped at 5000 label sets. The summary says
     when the cap was hit.
+
+### Fail CI when an alert loses a receiver { #fail-on-lost }
+
+With `--fail-on-lost`, `diff` also exits `1` if some alert no longer goes to a receiver it went to
+before. Here the new config pages only for `env="production"`:
+
+```bash
+amlint diff main.yml alertmanager.yml --fail-on-lost
+```
+
+```
+  team=db, severity=critical
+    receivers   db-pager → db-slack
+
+  1 routing change  · 1 loses a receiver  · 8 label sets checked
+```
+
+- Renaming a receiver, or moving alerts on purpose, fails too. Use the flag where such a change
+  should wait for a second look, not where it is routine.
+- One more receiver for an alert is fine, and so are new timings. An alert can't lose a receiver
+  that has no integration, such as `null`.
+- Only routes count. [Inhibit rules](#diff-inhibition) and time intervals hold an alert back for a
+  while, so they show up but don't fail. [`replay`](#replay) counts the alerts they really stopped.
+- If the routing can't be compared, `diff` exits `2`.
+
+### Inhibit rules { #diff-inhibition }
+
+An inhibit rule can silence a pager without touching a route. `diff` lists the rules that inhibit
+more alerts than the old config did, or fewer, and who gets those alerts:
+
+```
+  severity=~"warning|critical"  inhibited in more cases
+    while       alertname="ClusterDown" fires with the same cluster
+    receivers   default, db-pager, db-slack
+    rule        inhibit_rules[0]  alertmanager.yml:16:5
+
+  No routing changes  · 1 inhibition change  · 4 label sets checked
+```
+
+- Rules are compared by what they do. A new order, `source_match:` rewritten as
+  `source_matchers:`, or one rule with `severity=~"warning|info"` in place of two rules doesn't
+  show up. Neither does a rule that can't inhibit anything.
+- A rule that you widen is listed with `more cases`, and one that you narrow with `fewer cases`.
+  A rule that now does something else is listed twice, the new one and the old one.
+- Now and then a rule is listed that changes nothing, when amlint can't prove that the other rules
+  already cover it.
+- With `--format json`, each has `inhibited` (`more` or `less`), the `target`, `source` and `equal`
+  labels, the `receivers`, and the `rule` with its `line` and `column`.
+- They don't affect the exit code.
 
 ### Post the diff as a PR comment { #markdown-report }
 
@@ -752,6 +804,7 @@ flowchart LR
   comment.
 - The output is deterministic. Names from the config are escaped, so a receiver called
   `@team` doesn't ping anyone.
+- Changed [inhibit rules](#diff-inhibition) get a table of their own.
 - Exit codes are the same as for text output.
 
 The [GitHub Action](github-action.md#routing-diff-as-a-pr-comment) posts this report as a PR

@@ -1128,6 +1128,7 @@ def pull_request(files, tmp_path, monkeypatch):
         report = tmp_path / "amlint-routing-diff.md"
         if report.exists():
             report.unlink()
+        (tmp_path / "output").write_text("")
         p = subprocess.run(["bash", "-c", step["run"]], cwd=repo, env={**env, **values},
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
         assert not (repo / "alertmanager.yml@base").exists()
@@ -1183,10 +1184,50 @@ def test_the_action_says_so_when_the_replay_fails(prometheus, files, pull_reques
         assert "\n\n### amlint diff\n\n**1 routing change**" in comment
 
 
-def test_the_action_needs_a_base_to_replay(pull_request):
-    code, log, comment = pull_request(diff_base="", replay_history="alerts.json")
+@pytest.mark.parametrize("given", [{"replay_history": "alerts.json"}, {"fail_on_lost": "true"}])
+def test_the_action_needs_a_base(pull_request, given):
+    code, log, comment = pull_request(diff_base="", **given)
     assert code == 1 and comment == ""
-    assert log.startswith("::error title=amlint replay::") and "need diff-base" in log
+    assert log.startswith("::error title=amlint diff-base::") and "need diff-base" in log
+
+
+def test_the_action_fails_on_lost_receivers(prometheus, files, capsys, pull_request, tmp_path):
+    def outputs(**inputs):
+        code, log, comment = pull_request(**inputs)
+        assert (code, log) == (0, "") and "### amlint diff" in comment  # it is posted either way
+        return dict(line.split("=", 1) for line in (tmp_path / "output").read_text().splitlines())
+    assert "lost" not in outputs()
+    assert outputs(fail_on_lost="true")["lost"].startswith("An alert can lose a receiver")
+    # it is routed as before, but the alert that fired is inhibited
+    inhibited = OLD + ("inhibit_rules:\n  - source_matchers: [alertname=\"NodeDown\"]\n"
+                       "    target_matchers: [alertname=\"Slow\"]\n    equal: [team]\n")
+    assert "lost" not in outputs(new=inhibited, fail_on_lost="true")
+    prometheus.fire("2026-12-20 03:00", 60, alertname="NodeDown", team="db")
+    prometheus.fire("2026-12-20 03:05", alertname="Slow", team="db")
+    run(capsys, "--prometheus", prometheus.url, "--export", "alerts.json")
+    history = str(tmp_path / "alerts.json")
+    assert "lost" not in outputs(new=inhibited, replay_history=history)
+    assert outputs(new=inhibited, replay_history=history, fail_on_lost="true")["lost"].startswith(
+        "Alerts that really fired lose a receiver")
+    # the last step of the Action reads it
+    last = ACTION["runs"]["steps"][-1]
+    assert "|| steps.routing-diff.outputs.lost != ''" in last["if"]
+    p = subprocess.run(["bash", "-c", last["run"]], env={**os.environ, "AMLINT_LOST": "why"},
+                       capture_output=True, text=True)
+    assert (p.returncode, p.stdout) == (1, "::error title=amlint fail-on-lost::why\n")
+
+
+def test_the_action_fails_when_it_cannot_tell_if_a_receiver_is_lost(pull_request, tmp_path):
+    unreadable = OLD.replace('team="db", severity="critical"', 'team=~"\\\\pN"')
+    code, log, comment = pull_request(new=unreadable)
+    assert code == 0 and "Routing not compared" in comment
+    assert "lost=" not in (tmp_path / "output").read_text()
+    for new, posted in ((unreadable, "Routing not compared"), ("route: [", "")):
+        code, log, comment = pull_request(new=new, fail_on_lost="true")
+        assert code == 0 and posted in comment
+        (lost,) = (line for line in (tmp_path / "output").read_text().splitlines()
+                   if line.startswith("lost="))
+        assert "can't tell if an alert loses a receiver" in lost
 
 
 # ── Export and import ────────────────────────────────────────────────

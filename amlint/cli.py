@@ -51,7 +51,7 @@ from .linter import (
     _walk_routes,
     lint,
 )
-from .markdown import diff_report
+from .markdown import diff_report, some
 from .routing import GROUP_BY_ALL, Inhibitor, Router, RoutingError, diff_routing, route_coverage
 from .rules import CONFIG_SOURCE, RulesError, load_rules, project_rule_patterns, rule_files
 
@@ -175,7 +175,7 @@ def _input_options(args) -> dict:
 
 def _lint_file(path, input_format=None, matcher_strategy=None, **kwargs):
     """Load and lint one file. Findings get their line/col, and the ones disabled by
-    `# amlint:` comments in the file are dropped. Returns (cfg, findings)."""
+    `# amlint:` comments in the file are dropped. Returns (loaded, findings)."""
     content = _read(path)
     loaded = _load_input(path, content, input_format, matcher_strategy)
     # template files that ship inside the input replace the files next to it on disk
@@ -189,7 +189,7 @@ def _lint_file(path, input_format=None, matcher_strategy=None, **kwargs):
     for line, problem in loaded.problems:
         err_console.print(f"[yellow]warning:[/yellow] {where}:{line}: {escape(problem)}",
                           soft_wrap=True)
-    return loaded.cfg, findings
+    return loaded, findings
 
 
 def _location(path, f) -> str:
@@ -374,10 +374,10 @@ def _cmd_check(args):
     multi = len(args.files) > 1
     all_findings = []
     for path in args.files:
-        cfg, findings = _lint_file(path, ignore=ignore, severity=severity, only=only or None,
-                                   rules=rules, **_input_options(args))
+        loaded, findings = _lint_file(path, ignore=ignore, severity=severity, only=only or None,
+                                      rules=rules, **_input_options(args))
         if args.rules:
-            _warn_if_rule_file(path, cfg)
+            _warn_if_rule_file(path, loaded.cfg)
         all_findings.append((path, findings))
 
     if args.format == "json":
@@ -418,9 +418,9 @@ def _format_matchers(node: dict) -> list:
 def _cmd_tree(args) -> int:
     _, ignore, _, severity = _project_settings(args)
 
-    cfg, findings = _lint_file(args.file, ignore=ignore, severity=severity,
-                               **_input_options(args))
-    route = cfg.get("route")
+    loaded, findings = _lint_file(args.file, ignore=ignore, severity=severity,
+                                  **_input_options(args))
+    route = loaded.cfg.get("route")
     if not isinstance(route, dict):
         err_console.print("[red]No root 'route' defined.[/red]")
         return 2
@@ -966,33 +966,46 @@ def _cmd_init() -> int:
 
 
 def _routing_diff(old_cfg: dict, new_cfg: dict):
-    """(RoutingDiff, None), or (None, why the configs can't be compared)."""
+    """(RoutingDiff, the changes of its inhibit rules, None), or (None, [], why the configs can't
+    be compared)."""
+    from .inhibition import diff_inhibition
+    from .notifications import integrations
     routers = []
     for side, cfg in (("old", old_cfg), ("new", new_cfg)):
         try:
             routers.append(Router(cfg.get("route")))
         except RoutingError as e:
-            return None, f"{side} config: {e}"
-    return diff_routing(*routers), None
+            return None, [], f"{side} config: {e}"
+    notified = {name for name, items in integrations(old_cfg).items() if items}
+    # nothing was sent before the first config, so it can't inhibit more than that
+    inhibition = (diff_inhibition(old_cfg, new_cfg, routers[1]) if old_cfg.get("route") else [])
+    return diff_routing(*routers, notified=notified), inhibition, None
 
 
-def _routing_diff_json(rdiff, skipped) -> dict:
+def _routing_diff_json(rdiff, inhibition, skipped) -> dict:
     if rdiff is None:
         return {"skipped": skipped}
     return {
         "checked": rdiff.checked,
         "truncated": rdiff.truncated,
+        "losing": rdiff.losing,
         "changes": [{
             "labels": c.labels,
             "similar": c.similar,
+            "lost": c.lost,
             "differences": c.differences(),
             "old": [_route_match_json(m) for m in c.old],
             "new": [_route_match_json(m) for m in c.new],
         } for c in rdiff.changes],
+        "inhibition": [{
+            "inhibited": "more" if c.more else "less",
+            "target": c.target, "source": c.source, "equal": c.equal, "receivers": c.receivers,
+            "rule": c.rule, "line": c.line, "column": c.col,
+        } for c in inhibition],
     }
 
 
-def _print_routing_diff(rdiff, skipped) -> None:
+def _print_routing_diff(rdiff, inhibition, skipped, args) -> None:
     console.print(Rule("[bold]Routing[/bold]", style="dim"))
     if rdiff is None:
         console.print(f"\n  [yellow]Routing not compared:[/yellow] {escape(skipped)}\n")
@@ -1000,7 +1013,7 @@ def _print_routing_diff(rdiff, skipped) -> None:
     checked = f"{rdiff.checked} label set{'s' if rdiff.checked != 1 else ''} checked"
     if rdiff.truncated:
         checked += " (limit reached, not every combination was tried)"
-    if not rdiff.changes:
+    if not rdiff.changes and not inhibition:
         console.print(
             f"\n  [bold green]✓[/bold green]  No routing changes  [dim]· {checked}[/dim]\n"
         )
@@ -1020,22 +1033,48 @@ def _print_routing_diff(rdiff, skipped) -> None:
             more = "label set" if c.similar == 1 else "label sets"
             console.print(f"    [dim]and {c.similar} more {more} with the same change[/dim]")
         console.print()
-    noun = "change" if len(rdiff.changes) == 1 else "changes"
-    console.print(
-        f"  [yellow]{len(rdiff.changes)} routing {noun}[/yellow]  [dim]· {checked}[/dim]\n"
-    )
+    for c in inhibition:
+        console.print(f"  [bold]{escape(', '.join(c.target) or 'every alert')}[/bold]"
+                      f"  inhibited in {'more' if c.more else 'fewer'} cases", soft_wrap=True)
+        source = f"{', '.join(c.source) or 'any other alert'} fires"
+        if c.equal:
+            source += f" with the same {', '.join(c.equal)}"
+        path = _display(args.new if c.more else args.old)
+        for name, value in (("while", source), ("receivers", some(c.receivers)),
+                            ("rule", f"{c.rule}  {path}:{c.line}:{c.col}")):
+            if value:
+                console.print(f"    [dim]{name.ljust(9)}[/dim]   {escape(value)}", soft_wrap=True)
+        console.print()
+
+    def count(n, what) -> str:
+        return f"{n} {what} change{'s' if n != 1 else ''}"
+    n, losing = len(rdiff.changes), rdiff.losing
+    line = f"[yellow]{count(n, 'routing')}[/yellow]" if n else "No routing changes"
+    if losing:
+        line += f"  · [red]{losing} lose{'s' if losing == 1 else ''} a receiver[/red]"
+    if inhibition:
+        line += f"  · [yellow]{count(len(inhibition), 'inhibition')}[/yellow]"
+    console.print(f"  {line}  [dim]· {checked}[/dim]\n", soft_wrap=True)
 
 
 def _cmd_diff(args):
+    if args.fail_on_lost and args.no_routing:
+        err_console.print("[red]Cannot diff:[/red] --fail-on-lost compares the routing, so it "
+                          "doesn't go with --no-routing", soft_wrap=True)
+        return 2
     _, ignore, only, severity = _project_settings(args)
-    old_cfg, old_findings = _lint_file(args.old, ignore=ignore, severity=severity,
-                                       only=only or None, **_input_options(args))
-    new_cfg, new_findings = _lint_file(args.new, ignore=ignore, severity=severity,
-                                       only=only or None, **_input_options(args))
+    old, old_findings = _lint_file(args.old, ignore=ignore, severity=severity,
+                                   only=only or None, **_input_options(args))
+    new, new_findings = _lint_file(args.new, ignore=ignore, severity=severity,
+                                   only=only or None, **_input_options(args))
+    old_cfg, new_cfg = old.cfg, new.cfg
     if not old_cfg:
         # An empty old file (e.g. the config is new): nothing to fix, and nothing was routed.
         old_cfg, old_findings = {"route": {}}, []
-    rdiff, skipped = (None, None) if args.no_routing else _routing_diff(old_cfg, new_cfg)
+    rdiff, inhibition, skipped = ((None, [], None) if args.no_routing else
+                                  _routing_diff(old_cfg, new_cfg))
+    for c in inhibition:
+        c.line, c.col = (new if c.more else old).locate(c.rule)
 
     def key(f):
         return (f.code, f.where)
@@ -1060,6 +1099,14 @@ def _cmd_diff(args):
             remaining[k] -= 1
 
     unchanged = len(old_findings) - len(fixed)
+    code = 1 if added else 0
+    if args.fail_on_lost:
+        if rdiff is None:
+            err_console.print("[red]Cannot tell if an alert loses a receiver:[/red] the routing "
+                              f"was not compared: {escape(skipped)}", soft_wrap=True)
+            code = 2
+        elif rdiff.losing:
+            code = 1
 
     if args.format == "json":
         def entry(f):
@@ -1071,22 +1118,23 @@ def _cmd_diff(args):
             "unchanged": unchanged,
         }
         if not args.no_routing:
-            doc["routing"] = _routing_diff_json(rdiff, skipped)
+            doc["routing"] = _routing_diff_json(rdiff, inhibition, skipped)
         print(json.dumps(doc, ensure_ascii=False, indent=2))
-        return 1 if added else 0
+        return code
 
     if args.format == "markdown":
         tree = None if args.no_routing else mermaid.changed_routes(old_cfg.get("route"),
                                                                    new_cfg.get("route"))
         print(diff_report(_display(args.old), _display(args.new), added, fixed, unchanged,
-                          rdiff, skipped, routing=not args.no_routing, tree=tree), end="")
-        return 1 if added else 0
+                          rdiff, inhibition, skipped, routing=not args.no_routing, tree=tree),
+              end="")
+        return code
 
     if not added and not fixed:
         console.print("\n  [bold green]✓[/bold green]  No changes in findings.\n")
         if not args.no_routing:
-            _print_routing_diff(rdiff, skipped)
-        return 0
+            _print_routing_diff(rdiff, inhibition, skipped, args)
+        return code
 
     console.print()
     for f in fixed:
@@ -1111,8 +1159,8 @@ def _cmd_diff(args):
         f"  ·  {unchanged} unchanged\n"
     )
     if not args.no_routing:
-        _print_routing_diff(rdiff, skipped)
-    return 1 if added else 0
+        _print_routing_diff(rdiff, inhibition, skipped, args)
+    return code
 
 
 def _replay_side(cfg: dict, which: str, path: str):
@@ -1561,6 +1609,8 @@ def main(argv=None):
                     help="consider only findings with these codes")
     pd.add_argument("--no-routing", action="store_true", dest="no_routing",
                     help="skip the routing comparison (label sets routed differently)")
+    pd.add_argument("--fail-on-lost", action="store_true", dest="fail_on_lost",
+                    help="exit 1 also if an alert is no longer routed to one of its receivers")
 
     prp = sub.add_parser("replay", parents=[inputs],
                          help="show which alerts that really fired would reach other receivers",

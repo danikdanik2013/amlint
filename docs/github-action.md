@@ -40,6 +40,7 @@ findings; add `strict: true` to fail on WARN findings too.
 | `format` | `github` | `github`: findings become annotations. `text`: the console report in the job log |
 | `sarif` | `false` | Also upload findings to GitHub code scanning as SARIF ([below](#with-code-scanning-annotations)) |
 | `diff-base` | `""` | Git ref to compare `config-path` against; posts the routing diff as a PR comment ([below](#routing-diff-as-a-pr-comment)) |
+| `fail-on-lost` | `false` | Also fail the job if an alert loses a receiver compared with `diff-base` ([below](#fail-on-lost)) |
 | `replay-history` | `""` | File with the alerts that really fired; the PR comment shows which of them lose a receiver ([below](#replay)) |
 | `replay-prometheus` | `""` | Address of a Prometheus to read them from, in place of a file |
 | `replay-days` | `""` (30) | How many days back to read from Prometheus |
@@ -80,12 +81,13 @@ jobs:
 ```
 
 The comment has a summary line, then the label sets (combinations of alert labels) whose
-receivers changed, changed `group_by` and timings, and new and fixed findings with their
-`file:line:col`. Sections with nothing in them are left out. For example:
+receivers changed, changed `group_by` and timings,
+[inhibit rules](usage.md#diff-inhibition) that now inhibit more or fewer alerts, and new and fixed
+findings with their `file:line:col`. Sections with nothing in them are left out. For example:
 
 > ### amlint diff
 >
-> **2 routing changes** · no new findings · 0 fixed · 0 unchanged · 6 label sets checked
+> **2 routing changes** · **1 loses a receiver** · no new findings · 0 fixed · 0 unchanged · 6 label sets checked
 >
 > #### Receivers
 >
@@ -119,8 +121,9 @@ How it behaves:
 - **Job summary.** The report is also written to the job summary. Look there on pull
   requests from forks: their `GITHUB_TOKEN` is read-only, so the comment can't be posted,
   and the step logs a warning instead of failing.
-- **Never fails on findings.** The routing diff is informational. If `amlint diff` can't
-  read a config, the step logs a warning and posts nothing.
+- **Never fails on findings.** The routing diff is informational, unless you set
+  [`fail-on-lost`](#fail-on-lost). If `amlint diff` can't read a config, the step logs a warning
+  and posts nothing.
 - **Needs the base commit.** If the base commit isn't in the checkout, the step fails and
   says how to fix it. `fetch-depth: 0` is the simplest fix. Fetching only the base commit
   works too:
@@ -133,6 +136,28 @@ How it behaves:
 - `ignore` and `only` apply to the findings in the comment too.
 - A report longer than GitHub allows in a comment is cut at 65,000 characters. Run
   `amlint` locally for the rest, or see the job summary.
+
+### Fail the job when an alert loses a receiver { #fail-on-lost }
+
+The comment is easy to scroll past. With `fail-on-lost: true` the job fails if some alert no longer
+goes to a receiver it went to before, as with
+[`amlint diff --fail-on-lost`](usage.md#fail-on-lost):
+
+```yaml
+      - uses: danikdanik2013/amlint@v0.9.0
+        with:
+          config-path: alertmanager.yml
+          diff-base: ${{ github.event.pull_request.base.sha }}
+          fail-on-lost: true
+```
+
+- The comment is posted first, so it shows what was lost.
+- With a [replay](#replay), the job also fails if an alert that really fired loses a receiver. That
+  includes alerts that a new inhibit rule or time interval would have stopped.
+- It also fails if the routing can't be compared. A replay that can't read its alerts only logs a
+  warning.
+- A change that moves alerts on purpose fails too. If the check is required in your repository,
+  somebody has to be able to merge past it.
 
 ## Show the alerts that really fired { #replay }
 
@@ -179,7 +204,7 @@ reached, and get the file in a step before this one. Give its path as `replay-hi
 ```
 
 - **It needs `diff-base`**, the version of the config to compare with, and amlint `0.9.0`.
-- **It never fails the job.** The replay is informational, like the diff. If it can't read the
+- **It doesn't fail the job**, unless you set [`fail-on-lost`](#fail-on-lost). If it can't read the
   alerts, the comment says that they weren't replayed, and the log says why.
 - **Pull requests from forks** don't get secrets, so a Prometheus with a login refuses them.
 - **No change, no replay.** If the config is the same as at the base, Prometheus isn't asked.
@@ -226,7 +251,8 @@ checks can start failing your build. To choose when you upgrade, set `version`:
 
 Don't pin below `0.4.1`: the default `format: github` needs `0.4.0`, and `diff-base` needs
 `0.4.1`. The formats on the [Kubernetes & Mimir](kubernetes.md) page need `0.5.0` or later, and the
-**Changed routes** diagram in the PR comment needs `0.6.0`. The `replay-` inputs need `0.9.0`.
+**Changed routes** diagram in the PR comment needs `0.6.0`. The `replay-` inputs and
+`fail-on-lost` need `0.9.0`.
 
 ## Limits
 
