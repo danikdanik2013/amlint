@@ -44,6 +44,16 @@ def some(names: List[str], quote=str, limit: int = 5) -> str:
     return quote(", ".join(names[:limit])) + (f" and {left} more" if left > 0 else "")
 
 
+def position(path: str, line: int, col: int) -> str:
+    """A position in a config, for editors to open. The one of a running Alertmanager, which
+    `path` is the address of, has no file, but its Status page shows the lines."""
+    return f"{path}, line {line}" if is_url(path) else f"{path}:{line}:{col}"
+
+
+def is_url(path: str) -> bool:
+    return path.lower().startswith(("http://", "https://"))
+
+
 def _labels(labels: dict) -> str:
     return ", ".join(f"{k}={v}" for k, v in labels.items()) if labels else "(no labels)"
 
@@ -82,14 +92,14 @@ def _inhibition_rows(old: str, new: str, inhibition) -> List[List[str]]:
             code(", ".join(c.target)) if c.target else "every alert",
             f"in {'more' if c.more else 'fewer'} cases", source,
             some(c.receivers, code) if c.receivers else "—",
-            f"{code(c.rule)} ({code(f'{new if c.more else old}:{c.line}:{c.col}')})"])
+            f"{code(c.rule)} ({code(position(new if c.more else old, c.line, c.col))})"])
     return rows
 
 
 def _finding_rows(path: str, findings) -> List[List[str]]:
     rows = []
     for f in findings:
-        location = code(f"{path}:{f.line}:{f.col}")
+        location = code(position(path, f.line, f.col))
         if f.where:
             location += f" ({code(f.where)})"
         rows.append([_LEVEL[f.level], code(f.code), location, text(f.msg)])
@@ -98,10 +108,11 @@ def _finding_rows(path: str, findings) -> List[List[str]]:
 
 def diff_report(old: str, new: str, added, fixed, unchanged: int,
                 rdiff=None, inhibition=(), skipped: Optional[str] = None, routing: bool = True,
-                tree: Optional[str] = None) -> str:
+                tree: Optional[str] = None, findings: bool = True) -> str:
     """The report: a summary line, routing changes, the diagram of changed routes, then new
     and fixed findings. `old` / `new` are the file names shown in finding locations, and
-    `tree` is the Mermaid source from `mermaid.changed_routes` (already escaped)."""
+    `tree` is the Mermaid source from `mermaid.changed_routes` (already escaped). `findings` is
+    False if they weren't compared."""
     summary = []
     if routing and rdiff is not None:
         n = len(rdiff.changes)
@@ -112,8 +123,11 @@ def diff_report(old: str, new: str, added, fixed, unchanged: int,
             summary.append(f"**{_plural(len(inhibition), 'inhibition change')}**")
     elif routing:
         summary.append("routing not compared")
-    summary.append(f"**{_plural(len(added), 'new finding')}**" if added else "no new findings")
-    summary += [f"{len(fixed)} fixed", f"{unchanged} unchanged"]
+    if findings:
+        summary.append(f"**{_plural(len(added), 'new finding')}**" if added else "no new findings")
+        summary += [f"{len(fixed)} fixed", f"{unchanged} unchanged"]
+    else:
+        summary.append("findings not compared")
     if routing and rdiff is not None:
         checked = _plural(rdiff.checked, "label set") + " checked"
         if rdiff.truncated:

@@ -26,7 +26,8 @@ newer syntax or add dependencies casually.
 | `amlint/routing.py` | the Alertmanager routing and inhibition simulation behind `route`, `test` and `diff` |
 | `amlint/history.py`, `amlint/replay.py` | `amlint replay`: the alerts that fired, from Prometheus' HTTP API or an exported file, and who gets each under two configs |
 | `amlint/markdown.py`, `amlint/replay_markdown.py` | `--format markdown` of `diff` and `replay`, the reports for a PR comment |
-| `amlint/httpconfig.py` | the login for Prometheus: `--header`, and the `--http-config` file, read the way amtool and promtool read it |
+| `amlint/live.py` | the config a running Alertmanager has loaded, when a command gets its address in place of a file |
+| `amlint/httpconfig.py` | requests to Prometheus and Alertmanager and their login: `--header`, and the `--http-config` file, read the way amtool and promtool read it |
 | `amlint/notifications.py` | grouping, timings and the notification log, simulated over time: who gets each alert in `replay`, when, and the notification counts |
 | `amlint/implication.py` | matcher implication for `shadowed-route` and `inhibition.py` |
 | `amlint/inhibition.py` | what the inhibit rules of two configs do differently, for `diff` |

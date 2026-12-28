@@ -113,6 +113,7 @@ assistants can read [llms.txt](https://danikdanik2013.github.io/amlint/llms.txt)
 | See who gets an alert at 3 am on a Sunday | `amlint route alertmanager.yml severity=critical --at 'sunday 03:00'` |
 | Write unit tests for routing | `amlint test alertmanager.yml tests.yml` |
 | See what a change does to routing | `amlint diff old.yml new.yml` |
+| See whether Alertmanager runs the config in your repository | `amlint diff http://alertmanager:9093 alertmanager.yml` |
 | See which alerts that really fired would go elsewhere, and how many notifications you'd get | `amlint replay old.yml new.yml --prometheus http://prometheus:9090` |
 | Look at the route tree | `amlint tree alertmanager.yml` |
 | Draw the route tree as a Mermaid diagram | `amlint tree alertmanager.yml --format mermaid` |

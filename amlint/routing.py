@@ -434,6 +434,7 @@ _SETTINGS = (
     "group_by", "group_wait", "group_interval", "repeat_interval",
     "mute_time_intervals", "active_time_intervals",
 )
+_TIMINGS = ("group_wait", "group_interval", "repeat_interval")
 
 
 def _examples(seq, limit: int = _EXAMPLES_PER_REGEX) -> List[str]:
@@ -625,9 +626,16 @@ def receivers_of(router: Router, matchers: Iterable[Matcher]) -> List[str]:
     return list(found)
 
 
+@lru_cache(maxsize=None)
+def _comparable(key: str, value):
+    """A setting of a route, the same for 90m and 1h30m."""
+    return _parse_duration(value) if key in _TIMINGS else value
+
+
 def _outcome(matches: List[RouteMatch]) -> tuple:
     return tuple(sorted(
-        (m.receiver or "",) + tuple(getattr(m.opts, key) for key in _SETTINGS) for m in matches
+        (m.receiver or "",) + tuple(_comparable(key, getattr(m.opts, key)) for key in _SETTINGS)
+        for m in matches
     ))
 
 
@@ -659,7 +667,7 @@ class RoutingChange:
         for rcv in sorted(set(old_by) & set(new_by), key=str):
             for key in _SETTINGS:
                 a, b = getattr(old_by[rcv].opts, key), getattr(new_by[rcv].opts, key)
-                if a != b:
+                if _comparable(key, a) != _comparable(key, b):
                     out.append({"subject": rcv or "(none)", "setting": key,
                                 "old": _show(a), "new": _show(b)})
         if not out:  # e.g. the same receiver twice, once with other settings

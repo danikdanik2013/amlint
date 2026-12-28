@@ -1422,11 +1422,11 @@ def test_a_redirect_to_another_host_does_not_get_the_login(prometheus):
 
 
 def test_a_login_is_not_sent_unencrypted_after_https():
-    from amlint.httpconfig import _same_server
-    assert _same_server("http://a/x", "https://a:8443/y")
-    assert _same_server("https://A/x", "https://a/y")
-    assert not _same_server("https://a/x", "http://a/x")
-    assert not _same_server("http://a/x", "http://a.b/x")
+    from amlint.httpconfig import same_server
+    assert same_server("http://a/x", "https://a:8443/y")
+    assert same_server("https://A/x", "https://a/y")
+    assert not same_server("https://a/x", "http://a/x")
+    assert not same_server("http://a/x", "http://a.b/x")
 
 
 @pytest.fixture(scope="module")
@@ -1571,6 +1571,28 @@ def test_configs_that_cannot_be_replayed(prometheus, files, capsys, new, message
     code, out, err = run(capsys, "old.yml", "new.yml", "--prometheus", prometheus.url)
     assert code == 2 and out == "" and not prometheus.requests
     assert err.startswith("Cannot replay the new config (new.yml): ") and message in err
+
+
+def test_replay_on_a_running_alertmanager(prometheus, files, capsys, monkeypatch):
+    """The login is for Prometheus. A running config on another server doesn't get it."""
+    from amlint import live
+    logins = []
+
+    def fetch(url, login):
+        logins.append((url, login.headers, login.hint))
+        return files.old
+    monkeypatch.setattr(live, "fetch", fetch)
+    prometheus.fire("2026-12-20 03:05", alertname="A")
+    files(old="route: {receiver: a}\nreceivers: [{name: a, webhook_configs: [{url: 'http://a'}]}]\n")
+    files.old = "route: {receiver: a}\nreceivers: [{name: a, webhook_configs: [{url: 'http://a'}]}]\n"
+    same = prometheus.url.rsplit(":", 1)[0] + ":9093"
+    argv = ("old.yml", "--prometheus", prometheus.url, "--header", "Authorization: Bearer t0k")
+    for url in (same, "http://alertmanager:9093"):
+        code, _, err = run(capsys, url, *argv)
+        assert (code, err) == (0, "")
+    (_, sent, _), (_, kept, hint) = logins
+    assert sent == {"authorization": "Bearer t0k"} and kept == {}
+    assert hint.startswith("save its config to a file and replay that")
 
 
 def test_local_time_zone_is_noted(prometheus, files, capsys):

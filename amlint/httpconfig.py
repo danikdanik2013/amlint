@@ -1,16 +1,19 @@
-"""The login amlint sends to Prometheus: headers and TLS settings.
+"""Requests to Prometheus and Alertmanager, and the login they get: headers and TLS settings.
 
-They come from `--header`, and from the file of `--http-config`. That is the HTTP client config
-`promtool` and `amtool` read with `--http.config.file`, and it is read the same way: every value
-is text as it is written, paths are relative to the file, and a key amlint doesn't support is an
-error, as leaving it out could send a request that the file didn't mean.
+The login comes from `--header`, and from the file of `--http-config`. That is the HTTP client
+config `promtool` and `amtool` read with `--http.config.file`, and it is read the same way: every
+value is text as it is written, paths are relative to the file, and a key amlint doesn't support
+is an error, as leaving it out could send a request that the file didn't mean.
 
 No error message here has a value in it, since that may be a secret.
 """
 
+import http.client
+import json
 import os
 import re
 import ssl
+import urllib.error
 import urllib.request
 from base64 import b64encode
 from dataclasses import dataclass, field
@@ -37,6 +40,15 @@ class HTTPConfigError(ValueError):
     """The login can't be used."""
 
 
+class RequestError(ValueError):
+    """A server didn't give what was asked for. `status` is its HTTP status, if it answered with
+    an error."""
+
+    def __init__(self, message: str, status: Optional[int] = None) -> None:
+        super().__init__(message)
+        self.status = status
+
+
 @dataclass
 class Login:
     """What a request gets besides its address."""
@@ -44,6 +56,7 @@ class Login:
     context: Optional[ssl.SSLContext] = None
     follow_redirects: bool = True
     proxies: bool = True  # those of the environment, such as HTTPS_PROXY
+    hint: str = "see --header and --http-config"  # what to do when it lacks something
 
     def open(self, url: str, timeout: float):
         """The response of a GET request, as urllib.request.urlopen() returns it."""
@@ -73,15 +86,75 @@ class _Redirects(urllib.request.HTTPRedirectHandler):
         if not self._login.follow_redirects:
             return None
         request = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if request is not None and _same_server(self._url, newurl):
+        if request is not None and same_server(self._url, newurl):
             self._login.sign(request)
         return request
 
 
-def _same_server(url: str, other: str) -> bool:
+def same_server(url: str, other: str) -> bool:
     """Whether `other` is on the host of `url`, and no less encrypted."""
     a, b = urlsplit(url), urlsplit(other)
     return a.hostname == b.hostname and (a.scheme != "https" or b.scheme == "https")
+
+
+def server_address(url: str, service: str, example: str) -> str:
+    """The address of a server, which may have a path, without a slash at the end. RequestError
+    if it isn't one, or has a password in it."""
+    article = "an" if service[0] in "AEIOU" else "a"
+    if "@" in url.split("//", 1)[-1].split("/", 1)[0]:  # don't print this one
+        raise RequestError(f"the {service} address has a user name or password in it. Put them "
+                           f"into a file for --http-config instead")
+    try:
+        parts = urlsplit(url)
+        parts.port  # raises ValueError when it isn't a number
+        valid = parts.scheme in ("http", "https") and parts.hostname \
+            and not parts.query and not parts.fragment
+    except ValueError:
+        valid = False
+    if not valid:
+        raise RequestError(f"{url!r} is not {article} {service} address, such as {example}")
+    return url.rstrip("/")
+
+
+def get_json(login: Login, url: str, base: str, service: str, timeout: float, slow: str = ""):
+    """The JSON at `url`, an address of the `service` at `base`. `slow` is what to do when it
+    takes too long. RequestError if there is none."""
+    try:
+        with login.open(url, timeout) as response:
+            body = response.read()
+    except urllib.error.HTTPError as e:
+        with e:
+            detail = _error_of(e)
+        if e.code in (401, 403):
+            detail += (". It refused the login or the tenant" if login.headers else
+                       f". It needs a login or a tenant: {login.hint}")
+        raise RequestError(f"{base} answered HTTP {e.code} {e.reason}{detail}", e.code) from None
+    except (OSError, http.client.HTTPException) as e:  # URLError is an OSError
+        reason = getattr(e, "reason", None) or e
+        if isinstance(reason, ssl.SSLCertVerificationError):
+            raise RequestError(f"can't reach {service} at {base}: its certificate isn't "
+                               f"trusted: {reason.verify_message}. If a private CA signed it, "
+                               f"give that as ca_file with --http-config") from None
+        reason = getattr(reason, "strerror", None) or reason
+        if "timed out" in str(reason):
+            reason = f"it took too long to answer{slow}"
+        raise RequestError(f"can't reach {service} at {base}: "
+                           f"{str(reason) or type(e).__name__}") from None
+    try:
+        return json.loads(body)
+    except ValueError:
+        raise RequestError(f"{base} didn't answer with JSON. Is this the address of "
+                           f"{service} itself, and not of a login page or another "
+                           f"service?") from None
+
+
+def _error_of(response) -> str:
+    """The reason in a Prometheus error answer: {"status": "error", "error": "..."}."""
+    try:
+        doc = json.loads(response.read())
+        return f": {doc['error']}" if doc["error"] else ""
+    except (OSError, http.client.HTTPException, KeyError, TypeError, ValueError):
+        return ""
 
 
 def parse_header(text: str) -> Tuple[str, str]:
