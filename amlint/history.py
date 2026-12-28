@@ -54,6 +54,23 @@ def format_time(at: int) -> str:
     return datetime.fromtimestamp(at, timezone.utc).strftime(_TIME)
 
 
+def minute(at: int) -> str:
+    """A time for people to read, in UTC, such as 2026-12-19 03:10."""
+    return format_time(at)[:16].replace("T", " ")
+
+
+def rough_duration(seconds: float) -> str:
+    """A duration in its two biggest units, such as 2d 4h."""
+    parts = []
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60), ("s", 1)):
+        n, seconds = divmod(round(seconds), size)
+        if n or parts:
+            parts.append(f"{n}{unit}" if n else "")
+        if len(parts) == 2:
+            break
+    return " ".join(filter(None, parts))
+
+
 def _parse_time(text: str) -> int:
     return int(datetime.strptime(text, _TIME).replace(tzinfo=timezone.utc).timestamp())
 

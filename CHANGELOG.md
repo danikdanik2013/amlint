@@ -22,6 +22,10 @@
   Prometheus, Mimir or Grafana Cloud. `--header` sends a token or a tenant such as
   `X-Scope-OrgID`. `--http-config` reads the file `amtool` and `promtool` take as
   `--http.config.file`, with passwords, tokens, a private CA and client certificates.
+- The [GitHub Action](https://danikdanik2013.github.io/amlint/github-action/#replay) can replay
+  the alerts that really fired and show at the top of its PR comment which of them would lose a
+  receiver. Give it a Prometheus with `replay-prometheus`, or a file with `replay-history`.
+  Elsewhere, `amlint replay --format markdown` prints the same report.
 
 ### Fixed
 - Editor docs: Cursor, VSCodium and Gitpod get the VS Code extension from

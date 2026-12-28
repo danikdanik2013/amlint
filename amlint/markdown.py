@@ -1,5 +1,6 @@
 """
-Markdown report for `amlint diff --format markdown`, sized for a pull-request comment.
+Markdown report for `amlint diff --format markdown`, sized for a pull-request comment. The one of
+`amlint replay` is in replay_markdown.py.
 
 Everything that comes from a config (label values, receiver names, messages quoting them) is
 escaped, so it renders as the literal text: no Markdown, no HTML, no @mentions.

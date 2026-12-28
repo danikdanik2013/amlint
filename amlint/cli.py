@@ -1223,14 +1223,15 @@ def _replay_json(result, history, old, new) -> dict:
     }
 
 
-def _missed_text(missed, loaded, path) -> str:
-    """Why a receiver doesn't get an alert, in a few words; empty when no route leads there."""
+def _missed_text(missed, loaded, path, quote=str) -> str:
+    """Why a receiver doesn't get an alert, in a few words; empty when no route leads there.
+    What comes from the config or an alert goes through `quote`."""
     from . import notifications
-    names = ", ".join(missed.intervals)
+    names = quote(", ".join(missed.intervals))
     if missed.reason == notifications.INHIBITED:
         line, col = loaded.locate(missed.rule)
-        return (f"inhibited by {missed.rule} ({_display(path)}:{line}:{col}) while "
-                f"{_format_labels(missed.source)} fires")
+        return (f"inhibited by {quote(missed.rule)} ({quote(f'{_display(path)}:{line}:{col}')}) "
+                f"while {quote(_format_labels(missed.source))} fires")
     return {
         notifications.MUTED: f"muted by {names}",
         notifications.INACTIVE: f"outside {names}",
@@ -1240,35 +1241,19 @@ def _missed_text(missed, loaded, path) -> str:
     }.get(missed.reason, "")
 
 
-def _rough_duration(seconds) -> str:
-    """A duration in its two biggest units, such as 2d 4h."""
-    parts = []
-    for unit, size in (("d", 86400), ("h", 3600), ("m", 60), ("s", 1)):
-        n, seconds = divmod(round(seconds), size)
-        if n or parts:
-            parts.append(f"{n}{unit}" if n else "")
-        if len(parts) == 2:
-            break
-    return " ".join(filter(None, parts))
-
-
 def _print_replay(result, history, old, new, args) -> None:
-    from .history import format_time
-
-    def when(at) -> str:
-        return format_time(at)[:16].replace("T", " ")
+    from .history import minute, rough_duration
+    from .replay import SECTIONS
 
     def alerts(n) -> str:
         return f"{n} alert{'s' if n != 1 else ''}"
 
-    console.print(f"\n  {alerts(result.alerts)} fired from {when(history.start)} to "
-                  f"{when(history.end)} UTC, the first at {when(history.alerts[0].start)}\n",
+    console.print(f"\n  {alerts(result.alerts)} fired from {minute(history.start)} to "
+                  f"{minute(history.end)} UTC, the first at {minute(history.alerts[0].start)}\n",
                   soft_wrap=True)
     if not result.changes:
         console.print("  [bold green]✓[/bold green]  Every alert reaches the same receivers.\n")
-    for title, kinds in (("Alerts that lose a receiver", ("losing",)),
-                         ("Alerts that come later", ("later",)),
-                         ("Other changes", ("gaining", "sooner"))):
+    for title, kinds in SECTIONS:
         changes = [c for c in result.changes if c.kind in kinds]
         if not changes:
             continue
@@ -1291,7 +1276,7 @@ def _print_replay(result, history, old, new, args) -> None:
             for shifts, how, loaded, path in ((c.later, "later:", new, args.new),
                                               (c.sooner, "sooner, before:", old, args.old)):
                 for s in shifts:
-                    text = (f"{'up to ' if c.count > 1 else ''}{_rough_duration(s.seconds)} {how} "
+                    text = (f"{'up to ' if c.count > 1 else ''}{rough_duration(s.seconds)} {how} "
                             f"{_missed_text(s.held, loaded, path)}")
                     console.print(f"    [yellow]~ {escape(s.held.receiver)}[/yellow]"
                                   f"  [dim]{escape(text)}[/dim]", soft_wrap=True)
@@ -1304,7 +1289,7 @@ def _print_replay(result, history, old, new, args) -> None:
                               soft_wrap=True)
             other = {k: v for k, v in c.example.labels.items()
                      if k != "alertname" and k not in c.labels}
-            example = when(c.example.start) + " UTC" + (f", {_format_labels(other)}"
+            example = minute(c.example.start) + " UTC" + (f", {_format_labels(other)}"
                                                         if other else "")
             console.print(f"    [dim]{'at' if c.count == 1 else 'latest at'} "
                           f"{escape(example)}[/dim]", soft_wrap=True)
@@ -1398,6 +1383,11 @@ def _cmd_replay(args) -> int:
     result = replay(history, old_side, new_side)
     if args.format == "json":
         print(json.dumps(_replay_json(result, history, old, new), ensure_ascii=False, indent=2))
+    elif args.format == "markdown":
+        from .markdown import code
+        from .replay_markdown import replay_report
+        print(replay_report(result, history, lambda m: _missed_text(m, old, args.old, code),
+                            lambda m: _missed_text(m, new, args.new, code)), end="")
     else:
         _print_replay(result, history, old, new, args)
     return 1 if result.count("losing") and not args.exit_zero else 0
@@ -1598,7 +1588,8 @@ def main(argv=None):
     prp.add_argument("--export", metavar="FILE",
                      help="also save the alerts to this file, for --history; without configs, "
                           "only save them")
-    prp.add_argument("--format", choices=["text", "json"], default="text")
+    prp.add_argument("--format", choices=["text", "json", "markdown"], default="text",
+                     help="markdown is a compact report for a pull-request comment")
     prp.add_argument("--exit-zero", action="store_true", dest="exit_zero",
                      help="exit 0 even if an alert loses a receiver")
 
