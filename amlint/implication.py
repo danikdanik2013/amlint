@@ -1,6 +1,6 @@
 """
-Matcher implication, for shadowed-route: does every alert that matches one set of route
-matchers also match another?
+Matcher implication, for shadowed-route and for the inhibit rules in `amlint diff`: does every
+alert that matches one set of matchers also match another?
 
 Each matcher allows a set of values of its label: `="v"` allows v, `!="v"` everything but
 v, `=~"r"` the strings r matches in full and `!~"r"` the rest; a missing label is the
@@ -279,6 +279,20 @@ def _label_implies(premises: FrozenSet[Tuple[str, str]], op: str, value: str) ->
     if conclusion is None or any(a is None for a in autos):
         return False
     return _includes(autos, conclusion)
+
+
+_NEGATED = {"=": "!=", "!=": "=", "=~": "!~", "!~": "=~"}
+
+
+def contradict(matchers: Iterable[Matcher]) -> bool:
+    """True if provably no alert matches all of these: a label has a matcher that the others
+    for it rule out."""
+    by_label: Dict[str, List[Tuple[str, str]]] = {}
+    for label, op, value in matchers:
+        by_label.setdefault(label, []).append((op, value))
+    return any(
+        op in _NEGATED and _label_implies(frozenset(ms[:i] + ms[i + 1:]), _NEGATED[op], value)
+        for ms in by_label.values() if len(ms) > 1 for i, (op, value) in enumerate(ms))
 
 
 def implies(later: Iterable[Matcher], earlier: Iterable[Matcher]) -> bool:

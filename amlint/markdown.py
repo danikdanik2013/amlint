@@ -38,6 +38,12 @@ def _plural(n: int, word: str) -> str:
     return f"{n} {word}{'' if n == 1 else 's'}"
 
 
+def some(names: List[str], quote=str, limit: int = 5) -> str:
+    """Names for one line of a report, without the ones that don't fit."""
+    left = len(names) - limit
+    return quote(", ".join(names[:limit])) + (f" and {left} more" if left > 0 else "")
+
+
 def _labels(labels: dict) -> str:
     return ", ".join(f"{k}={v}" for k, v in labels.items()) if labels else "(no labels)"
 
@@ -66,6 +72,20 @@ def _routing_rows(rdiff):
     return receivers, settings
 
 
+def _inhibition_rows(old: str, new: str, inhibition) -> List[List[str]]:
+    rows = []
+    for c in inhibition:
+        source = f"{code(', '.join(c.source)) if c.source else 'any other alert'} fires"
+        if c.equal:
+            source += f" with the same {code(', '.join(c.equal))}"
+        rows.append([
+            code(", ".join(c.target)) if c.target else "every alert",
+            f"in {'more' if c.more else 'fewer'} cases", source,
+            some(c.receivers, code) if c.receivers else "—",
+            f"{code(c.rule)} ({code(f'{new if c.more else old}:{c.line}:{c.col}')})"])
+    return rows
+
+
 def _finding_rows(path: str, findings) -> List[List[str]]:
     rows = []
     for f in findings:
@@ -77,7 +97,7 @@ def _finding_rows(path: str, findings) -> List[List[str]]:
 
 
 def diff_report(old: str, new: str, added, fixed, unchanged: int,
-                rdiff=None, skipped: Optional[str] = None, routing: bool = True,
+                rdiff=None, inhibition=(), skipped: Optional[str] = None, routing: bool = True,
                 tree: Optional[str] = None) -> str:
     """The report: a summary line, routing changes, the diagram of changed routes, then new
     and fixed findings. `old` / `new` are the file names shown in finding locations, and
@@ -86,6 +106,10 @@ def diff_report(old: str, new: str, added, fixed, unchanged: int,
     if routing and rdiff is not None:
         n = len(rdiff.changes)
         summary.append(f"**{_plural(n, 'routing change')}**" if n else "no routing changes")
+        if rdiff.losing:
+            summary.append(f"**{rdiff.losing} lose{'s' if rdiff.losing == 1 else ''} a receiver**")
+        if inhibition:
+            summary.append(f"**{_plural(len(inhibition), 'inhibition change')}**")
     elif routing:
         summary.append("routing not compared")
     summary.append(f"**{_plural(len(added), 'new finding')}**" if added else "no new findings")
@@ -109,6 +133,10 @@ def diff_report(old: str, new: str, added, fixed, unchanged: int,
             out += ["#### Grouping and timings", ""]
             out += _table(["labels", "receiver", "setting", "before", "after"], settings,
                           "changed settings")
+        if inhibition:
+            out += ["#### Inhibition", ""]
+            out += _table(["alerts", "inhibited", "while", "receivers", "rule"],
+                          _inhibition_rows(old, new, inhibition), "inhibit rules")
     if routing and tree:
         out += ["#### Changed routes", "",
                 "Green: added · yellow: changed · red, dashed: removed · grey: unchanged "

@@ -26,6 +26,14 @@
   the alerts that really fired and show at the top of its PR comment which of them would lose a
   receiver. Give it a Prometheus with `replay-prometheus`, or a file with `replay-history`.
   Elsewhere, `amlint replay --format markdown` prints the same report.
+- `amlint diff` lists the inhibit rules that
+  [inhibit more alerts](https://danikdanik2013.github.io/amlint/usage/#diff-inhibition) than the
+  old config did, or fewer, and who gets those alerts. It compares what the rules do, so a new
+  order or spelling doesn't show up.
+- `amlint diff --fail-on-lost` also exits `1` if an alert
+  [loses a receiver](https://danikdanik2013.github.io/amlint/usage/#fail-on-lost). The GitHub
+  Action has the same as `fail-on-lost`. Without it, `diff` and the PR comment only say how many
+  changes lose one.
 
 ### Fixed
 - Editor docs: Cursor, VSCodium and Gitpod get the VS Code extension from

@@ -41,6 +41,12 @@ inputs:
       (fetch-depth: 0). Ignored on other events.
     required: false
     default: ''
+  fail-on-lost:
+    description: >-
+      Also fail the job if an alert loses a receiver compared with diff-base: in the routing
+      diff, or in the replay if there is one ('true'/'false'). Needs diff-base and amlint 0.9.0.
+    required: false
+    default: 'false'
   replay-history:
     description: >-
       File with the alerts that really fired, from `amlint replay --export`. The PR comment then
@@ -132,7 +138,8 @@ runs:
     - name: Routing diff
       id: routing-diff
       if: >-
-        (inputs.diff-base != '' || inputs.replay-history != '' || inputs.replay-prometheus != '') &&
+        (inputs.diff-base != '' || inputs.fail-on-lost == 'true' ||
+        inputs.replay-history != '' || inputs.replay-prometheus != '') &&
         (github.event_name == 'pull_request' || github.event_name == 'pull_request_target')
       shell: bash
       env:
@@ -140,6 +147,7 @@ runs:
         AMLINT_BASE: ${{ inputs.diff-base }}
         AMLINT_IGNORE: ${{ inputs.ignore }}
         AMLINT_ONLY: ${{ inputs.only }}
+        AMLINT_FAIL_ON_LOST: ${{ inputs.fail-on-lost }}
         AMLINT_HISTORY: ${{ inputs.replay-history }}
         AMLINT_PROMETHEUS: ${{ inputs.replay-prometheus }}
         AMLINT_DAYS: ${{ inputs.replay-days }}
@@ -148,7 +156,7 @@ runs:
       run: |
         set -euo pipefail
         if [ -z "$AMLINT_BASE" ]; then
-          echo "::error title=amlint replay::replay-history and replay-prometheus need diff-base, the commit with the config to compare with."
+          echo "::error title=amlint diff-base::fail-on-lost, replay-history and replay-prometheus need diff-base, the commit with the config to compare with."
           exit 1
         fi
         if ! git rev-parse --verify --quiet "$AMLINT_BASE^{commit}" > /dev/null; then
@@ -183,15 +191,30 @@ runs:
         if [ -n "$AMLINT_ONLY" ]; then set -- "$@" --only "$AMLINT_ONLY"; fi
         rc=0
         amlint "$@" > "$report.body" || rc=$?
-        if [ "$rc" -gt 1 ]; then  # 1 only means new findings
+        if [ "$rc" -gt 1 ] || [ ! -s "$report.body" ]; then  # 1 only means new findings
           echo "::warning title=amlint diff-base::amlint diff failed (exit $rc), so there is no routing diff."
+          if [ "$AMLINT_FAIL_ON_LOST" = "true" ]; then
+            echo "lost=amlint diff failed, so it can't tell if an alert loses a receiver." >> "$GITHUB_OUTPUT"
+          fi
           exit 0
+        fi
+
+        # With fail-on-lost, why the last step has to fail. The comment is posted before that.
+        lost=""
+        if [ "$AMLINT_FAIL_ON_LOST" = "true" ]; then
+          amlint diff "$old" "$AMLINT_CONFIG" --format json > "$report.json" 2> /dev/null || true
+          losing=$(python -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["routing"]["losing"])' "$report.json" 2> /dev/null) || losing=unknown
+          case "$losing" in
+            0) ;;
+            unknown) lost="amlint can't tell if an alert loses a receiver: it couldn't compare the routing (the PR comment and the job summary say why), or is older than 0.9.0." ;;
+            *) lost="An alert can lose a receiver with this change. The PR comment and the job summary show which." ;;
+          esac
         fi
 
         # The alerts that really fired go first: they are what the change would have done.
         : > "$report.replay"
         if [ -n "$AMLINT_HISTORY$AMLINT_PROMETHEUS" ] && [ "$unchanged" = "false" ]; then
-          set -- replay "$old" "$AMLINT_CONFIG" --format markdown --exit-zero
+          set -- replay "$old" "$AMLINT_CONFIG" --format markdown
           if [ -n "$AMLINT_HISTORY" ]; then set -- "$@" --history "$AMLINT_HISTORY"; fi
           if [ -n "$AMLINT_PROMETHEUS" ]; then set -- "$@" --prometheus "$AMLINT_PROMETHEUS"; fi
           if [ -n "$AMLINT_DAYS" ]; then set -- "$@" --days "$AMLINT_DAYS"; fi
@@ -199,7 +222,13 @@ runs:
           while IFS= read -r header; do
             if [ -n "$header" ]; then set -- "$@" --header "$header"; fi
           done <<< "$AMLINT_HEADERS"
-          if ! amlint "$@" > "$report.replay"; then
+          rc=0
+          amlint "$@" > "$report.replay" || rc=$?
+          if [ "$rc" -eq 1 ] && [ -s "$report.replay" ]; then  # an alert loses a receiver
+            if [ "$AMLINT_FAIL_ON_LOST" = "true" ]; then
+              lost="Alerts that really fired lose a receiver with this change. The PR comment and the job summary show which."
+            fi
+          elif [ "$rc" -ne 0 ]; then
             echo "::warning title=amlint replay::amlint replay failed, so the comment doesn't show what happens to the alerts that really fired. The log of this step says why."
             {
               echo "### amlint replay"
@@ -216,6 +245,7 @@ runs:
           echo "<sub>$footer Updated on every push.</sub>"
         } > "$report"
         cat "$report" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+        if [ -n "$lost" ]; then echo "lost=$lost" >> "$GITHUB_OUTPUT"; fi
         echo "report=$report" >> "$GITHUB_OUTPUT"
         echo "unchanged=$unchanged" >> "$GITHUB_OUTPUT"
 
@@ -287,6 +317,10 @@ runs:
         fi
 
     - name: Fail if amlint found issues
-      if: steps.check.outcome == 'failure'
+      if: steps.check.outcome == 'failure' || steps.routing-diff.outputs.lost != ''
       shell: bash
-      run: exit 1
+      env:
+        AMLINT_LOST: ${{ steps.routing-diff.outputs.lost }}
+      run: |
+        if [ -n "$AMLINT_LOST" ]; then echo "::error title=amlint fail-on-lost::$AMLINT_LOST"; fi
+        exit 1

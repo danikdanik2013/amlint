@@ -28,7 +28,8 @@ newer syntax or add dependencies casually.
 | `amlint/markdown.py`, `amlint/replay_markdown.py` | `--format markdown` of `diff` and `replay`, the reports for a PR comment |
 | `amlint/httpconfig.py` | the login for Prometheus: `--header`, and the `--http-config` file, read the way amtool and promtool read it |
 | `amlint/notifications.py` | grouping, timings and the notification log, simulated over time: who gets each alert in `replay`, when, and the notification counts |
-| `amlint/implication.py` | matcher implication for `shadowed-route` |
+| `amlint/implication.py` | matcher implication for `shadowed-route` and `inhibition.py` |
+| `amlint/inhibition.py` | what the inhibit rules of two configs do differently, for `diff` |
 | `amlint/formats.py` | input formats: Secret, ConfigMap, Helm values, Mimir/Cortex, AlertmanagerConfig |
 | `amlint/grafana.py` | Grafana Alerting provisioning files, exports and Alertmanager config, read as a config |
 | `amlint/rules.py` | Prometheus alerting rules for `--rules` |

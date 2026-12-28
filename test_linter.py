@@ -3875,6 +3875,262 @@ def test_cli_diff_routing_skipped_when_config_cannot_be_simulated(tmp_path, caps
     assert "old config" in json.loads(capsys.readouterr().out)["routing"]["skipped"]
 
 
+# ── amlint diff: lost receivers and inhibit rules ────────────────────
+
+def _inhibition(old_rules, new_rules, route=None):
+    """(in more cases?, rule, receivers) of each change, for rules given as (source, target,
+    equal labels)."""
+    from amlint.inhibition import diff_inhibition
+    from amlint.routing import Router
+
+    def cfg(rules):
+        return {"inhibit_rules": [
+            r if isinstance(r, dict) else
+            {"source_matchers": r[0], "target_matchers": r[1], "equal": r[2]} for r in rules]}
+    return [(c.more, c.rule, c.receivers) for c in diff_inhibition(
+        cfg(old_rules), cfg(new_rules), Router(route or {"receiver": "d"}))]
+
+
+_CRITICAL = (['severity="critical"'], ['severity="warning"'], ["cluster", "alertname"])
+
+
+def test_inhibition_diff_shows_who_a_new_rule_affects():
+    assert _inhibition([], [_CRITICAL], _DB_ROUTE) == [
+        (True, "inhibit_rules[0]", ["default", "slack-db", "infra-slack"])]  # not the pager
+    assert _inhibition([_CRITICAL], [], _DB_ROUTE) == [
+        (False, "inhibit_rules[0]", ["default", "slack-db", "infra-slack"])]
+    team = (['alertname="Down"'], ['team="db"', 'severity="critical"'], ["cluster"])
+    assert _inhibition([_CRITICAL], [team, _CRITICAL], _DB_ROUTE) == [
+        (True, "inhibit_rules[0]", ["pagerduty-db"])]
+
+
+@pytest.mark.parametrize("old, new", [
+    # another order, spelling or order of the labels
+    ([_CRITICAL, (['a="1"'], ['b="1"'], [])], [(['a="1"'], ['b="1"'], []), _CRITICAL]),
+    ([{"source_match": {"severity": "critical"}, "target_match_re": {"severity": "warning"},
+       "equal": ["alertname", "cluster"]}], [_CRITICAL]),
+    # one rule for each value, or a regex for all of them
+    ([(['s="1"'], ['s="2"'], ["c"]), (['s="1"'], ['s="3"'], ["c"])],
+     [(['s="1"'], ['s=~"2|3"'], ["c"])]),
+    ([(['s="1"'], ['s=~"^(2|3)$"'], ["c"])], [(['s="1"'], ['s=~"3|2"'], ["c"])]),
+    # a second rule that adds nothing
+    ([_CRITICAL], [_CRITICAL, (['severity="critical"', 'team="db"'], ['severity="warning"'],
+                               ["alertname", "cluster"])]),
+    # both sides have one team, so equal: [team] says nothing new
+    ([(['a="1"', 'team="x"'], ['a="2"', 'team="x"'], ["team"])],
+     [(['a="1"', 'team="x"'], ['a="2"', 'team="x"'], [])]),
+    # an alert on both sides is never inhibited by another one, so this rule does nothing
+    ([], [(['severity="critical"'], ['severity="critical"'], ["cluster"])]),
+    ([], [(['a="1"'], ['b="1"', 'b="2"'], [])]),
+    # nor two alerts with the same name and different names
+    ([], [(['alertname="Down"'], ['alertname="Slow"'], ["alertname", "cluster"])]),
+    ([], [(['alertname=~"Down|Gone"'], ['alertname=~"Slow.*"'], ["alertname"])]),
+    # a regex amlint can't evaluate, but the same one
+    ([(['a=~"\\\\pN+"'], ['b="1"'], [])], [(['a=~"\\\\pN+"'], ['b="1"'], [])]),
+])
+def test_inhibition_diff_is_quiet_when_nothing_changes(old, new):
+    assert _inhibition(old, new) == []
+    assert _inhibition(new, old) == []
+
+
+@pytest.mark.parametrize("narrow, wide", [
+    (_CRITICAL, (['severity="critical"'], ['severity="warning"'], ["cluster"])),
+    (_CRITICAL, (['severity="critical"'], ['severity=~"warning|info"'], ["cluster", "alertname"])),
+    (_CRITICAL, (['severity=~"critical|error"'], ['severity="warning"'], ["cluster", "alertname"])),
+    ((['a="1"'], ['a="2"', 'c!="3"'], []), (['a="1"'], ['a="2"'], [])),
+])
+def test_inhibition_diff_has_only_the_wider_side(narrow, wide):
+    assert [c[:2] for c in _inhibition([narrow], [wide])] == [(True, "inhibit_rules[0]")]
+    assert [c[:2] for c in _inhibition([wide], [narrow])] == [(False, "inhibit_rules[0]")]
+
+
+def test_inhibition_diff_knows_alerts_on_both_sides_are_exempt():
+    # wider matchers, but now every critical and warning alert is on both sides
+    both = (['severity=~".+"'], ['severity=~".+"'], ["cluster", "alertname"])
+    assert [c[:2] for c in _inhibition([_CRITICAL], [both])] == [(False, "inhibit_rules[0]")]
+    # {s=1, t=b} inhibits {s=1, t=a} by the first of the two rules, but it is exempt from the one
+    two = [(['s="1"'], ['t="a"'], []), (['s="1"'], ['t="b"'], [])]
+    assert [c[0] for c in _inhibition(two, [(['s="1"'], ['t=~"a|b"'], [])])] == [False, False]
+
+
+def test_inhibition_diff_agrees_with_every_pair_of_alerts():
+    import itertools
+    import random
+
+    from amlint.routing import Inhibitor
+    rng = random.Random(7)
+    alerts = [{k: v for k, v in (("a", a), ("b", b)) if v}
+              for a in ("", "x", "y", "xy") for b in ("", "x", "y")]
+    values = ["x", "y", ""]
+    regexes = ["x|y", "x.*", ".+", "^(x|xy)$", "[xy]", ".*"]
+
+    def matcher():
+        op = rng.choice(["=", "=", "=", "!=", "=~", "=~", "!~"])
+        value = rng.choice(regexes if "~" in op else values)
+        return f'{rng.choice("ab")}{op}"{value}"'
+
+    def rule():
+        return {"source_matchers": [matcher() for _ in range(rng.randint(0, 2))],
+                "target_matchers": [matcher() for _ in range(rng.randint(1, 2))],
+                "equal": rng.sample(["a", "b"], rng.choice([0, 0, 1, 2]))}
+
+    def edit(rules):
+        rules = [dict(r) for r in rules]
+        for _ in range(rng.randint(1, 2)):
+            r = rng.choice(rules)
+            r[rng.choice(["source_matchers", "target_matchers"])] = [matcher()]
+        return rng.choice([rules, rules[::-1], rules + [rule()], rules[1:]])
+
+    def inhibited(rules):
+        inhibitor = Inhibitor(rules)
+        return {(i, j) for (i, s), (j, a) in itertools.product(enumerate(alerts), repeat=2)
+                if inhibitor.inhibited_by(a, [s])}
+    differ = 0
+    for _ in range(300):
+        old = [rule() for _ in range(rng.randint(1, 2))]
+        new = edit(old)
+        before, after = inhibited(old), inhibited(new)
+        got = {more for more, _, _ in _inhibition(old, new)}
+        differ += before != after
+        if after - before:
+            assert True in got, (old, new)
+        if before - after:
+            assert False in got, (old, new)
+    assert differ > 150
+
+
+_PAGED = """\
+route:
+  receiver: default
+  routes:
+    - matchers: [team="db", severity="critical"]
+      receiver: db-pager
+    - matchers: [team="db"]
+      receiver: db-slack
+    - matchers: [severity="none"]
+      receiver: "null"
+receivers:
+  - {name: default, webhook_configs: [{url: "http://hooks.internal/default"}]}
+  - {name: db-pager, pagerduty_configs: [{routing_key_file: /etc/pagerduty}]}
+  - {name: db-slack, slack_configs: [{api_url_file: /etc/slack, channel: "#db"}]}
+  - {name: "null"}
+"""
+
+
+@pytest.fixture
+def diff(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+
+    def run(old, new, *argv):
+        (tmp_path / "old.yml").write_text(old)
+        (tmp_path / "new.yml").write_text(new)
+        try:
+            code = main(["diff", "old.yml", "new.yml", *argv])
+        except SystemExit as e:
+            code = e.code
+        out, err = capsys.readouterr()
+        return code, out, err
+    return run
+
+
+def test_cli_diff_fail_on_lost(diff):
+    lost = _PAGED.replace("receiver: db-pager\n", "receiver: db-slack\n")
+    lost = "# amlint: disable-file=unused-receiver\n" + lost
+    assert diff(_PAGED, lost)[0] == 0  # only when asked to
+    code, out, err = diff(_PAGED, lost, "--fail-on-lost")
+    assert (code, err) == (1, "")
+    assert "  1 routing change  · 1 loses a receiver  · " in out
+    code, out, _ = diff(_PAGED, lost, "--fail-on-lost", "--format", "markdown")
+    assert code == 1 and "**1 routing change** · **1 loses a receiver** · no new findings" in out
+    code, out, _ = diff(_PAGED, lost, "--fail-on-lost", "--format", "json")
+    routing = json.loads(out)["routing"]
+    assert code == 1 and routing["losing"] == 1 and routing["changes"][0]["lost"] == ["db-pager"]
+
+
+@pytest.mark.parametrize("new", [
+    _PAGED,
+    # one more receiver, other timings
+    _PAGED.replace("receiver: db-pager\n", "receiver: db-pager\n      continue: true\n"),
+    _PAGED.replace("  receiver: default\n", "  receiver: default\n  group_wait: 5s\n"),
+    # nobody heard of these before
+    "# amlint: disable-file=unused-receiver\n"
+    + _PAGED.replace('receiver: "null"\n', "receiver: db-slack\n"),
+    # inhibited is not lost: they arrive when nothing else fires
+    _PAGED + 'inhibit_rules: [{source_matchers: [a="1"], target_matchers: [b="1"], equal: [c]}]\n',
+])
+def test_cli_diff_fail_on_lost_passes(diff, new):
+    code, out, _ = diff(_PAGED, new, "--fail-on-lost", "--format", "json")
+    assert code == 0 and json.loads(out)["routing"]["losing"] == 0
+    assert "lose" not in diff(_PAGED, new)[1]
+
+
+def test_cli_diff_fail_on_lost_needs_the_routing(diff):
+    code, out, err = diff(_PAGED, _PAGED, "--fail-on-lost", "--no-routing")
+    assert (code, out) == (2, "") and "--fail-on-lost compares the routing" in err
+    unreadable = _PAGED.replace('team="db", severity="critical"', 'team=~"\\\\pN"')
+    for form in ("text", "markdown", "json"):
+        code, out, err = diff(unreadable, _PAGED, "--fail-on-lost", "--format", form)
+        assert code == 2 and "Cannot tell if an alert loses a receiver" in err
+        assert "compared" in out or "skipped" in out
+    # a new config: nobody got anything before
+    assert "Cannot tell" not in diff("", _PAGED, "--fail-on-lost")[2]
+
+
+_INHIBITS = _PAGED + """\
+inhibit_rules:
+  - source_matchers: [alertname="NodeDown"]
+    target_matchers: [team="db"]
+    equal: [instance]
+"""
+
+
+def test_cli_diff_shows_inhibit_rules(diff):
+    code, out, _ = diff(_PAGED, _INHIBITS)
+    assert code == 0
+    section = out[out.index("Routing"):].splitlines()[2:]
+    assert section == [
+        '  team="db"  inhibited in more cases',
+        '    while       alertname="NodeDown" fires with the same instance',
+        "    receivers   db-slack, db-pager",
+        "    rule        inhibit_rules[0]  new.yml:16:5",
+        "",
+        "  No routing changes  · 1 inhibition change  · 6 label sets checked",
+        ""]
+    code, out, _ = diff(_INHIBITS, _PAGED)
+    assert '  team="db"  inhibited in fewer cases\n' in out
+    assert "inhibit_rules[0]  old.yml:16:5" in out
+    assert "inhibition" not in diff(_INHIBITS, _INHIBITS.replace("[instance]", '["instance"]'))[1]
+    assert "inhibited" not in diff("", _INHIBITS)[1]  # a new config has nothing to compare with
+
+
+def test_cli_diff_inhibit_rules_in_markdown_and_json(diff):
+    _, out, _ = diff(_PAGED, _INHIBITS, "--format", "markdown")
+    assert out.splitlines()[2] == ("No routing changes · **1 inhibition change** · no new findings "
+                                   "· 0 fixed · 2 unchanged · 6 label sets checked")
+    assert out.endswith("""\
+#### Inhibition
+
+| alerts | inhibited | while | receivers | rule |
+| --- | --- | --- | --- | --- |
+| `team="db"` | in more cases | `alertname="NodeDown"` fires with the same `instance` | \
+`db-slack, db-pager` | `inhibit_rules[0]` (`new.yml:16:5`) |
+""")
+    _, out, _ = diff(_PAGED, _INHIBITS, "--format", "json")
+    assert json.loads(out)["routing"]["inhibition"] == [{
+        "inhibited": "more", "target": ['team="db"'], "source": ['alertname="NodeDown"'],
+        "equal": ["instance"], "receivers": ["db-slack", "db-pager"],
+        "rule": "inhibit_rules[0]", "line": 16, "column": 5}]
+    # no source matchers, no equal, and more receivers than fit
+    routes = "".join(f"    - {{matchers: [x=\"{i}\"], receiver: r{i}}}\n" for i in range(7))
+    receivers = "".join(f"  - {{name: r{i}}}\n" for i in range(7))
+    many = f"route:\n  receiver: d\n  routes:\n{routes}receivers:\n  - {{name: d}}\n{receivers}"
+    rule = 'inhibit_rules: [{target_matchers: [alertname="Info|x"]}]\n'
+    _, out, _ = diff(many, many + rule, "--format", "markdown")
+    assert ("| `alertname=\"Info\\|x\"` | in more cases | any other alert fires | "
+            "`d, r0, r1, r2, r3` and 3 more |") in out
+    assert "d, r0, r1, r2, r3 and 3 more\n" in diff(many, many + rule)[1]
+
+
 # ── amlint diff --format markdown ────────────────────────────────────
 
 def _markdown_diff(*argv):
