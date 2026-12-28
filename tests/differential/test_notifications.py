@@ -109,6 +109,8 @@ def chosen(case: str) -> List[Tuple[dict, List[Event]]]:
         ({"repeat_interval": "1h"}, [(0, 9, warn), (3, 9, crit)]),
         # nobody hears that warn resolved, so it isn't new when it comes back
         ({"repeat_interval": "1h"}, [(0, 5, warn), (3, 7, crit), (10, 30, warn)]),
+        # nor when it resolved, or comes back, while the route is muted
+        ({"mute_time_intervals": ["after"]}, [(0, 10, warn), (12, 30, warn)]),
         # an alert that resolved while the route was muted isn't in the first notification
         ({"mute_time_intervals": ["before"]}, [(0, 5, warn), (0, 30, other)]),
         # an alert that resolves within group_wait is never sent

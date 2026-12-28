@@ -807,7 +807,8 @@ silent.
 
 - `-` is a receiver that no longer gets the alerts, `+` one that gets them now. The reason
   follows when a route still leads there: the alert is inhibited, the route is muted, the
-  receiver has no integration, or the alert [resolved too soon](#replay-alert).
+  receiver has no integration, or the alert [resolved too soon](#replay-alert) or
+  [isn't new](#replay-not-new).
 - `~` is a receiver that still gets the alerts, but later: they are inhibited or muted at
   first, and still fire when that ends. It says `sooner, before:` when the old config held them
   back. For several alerts, the time is the longest one.
@@ -842,7 +843,7 @@ later: check that list yourself. Use `--exit-zero` when a change moves alerts on
 - the `lost` and `gained` receivers. For a lost one, `reason` says why the new config doesn't
   deliver to it, and for a gained one, why the old config didn't: `not-routed`, `inhibited`,
   `muted`, `inactive` (outside its `active_time_intervals`), `resolved` (before its group was
-  sent) or `no-integration`
+  sent), [`not-new`](#replay-not-new) or `no-integration`
 - the receivers that get them `later` or `sooner`, with the `reason` they were held back and the
   difference in `seconds`, the longest one for several alerts
 - `undelivered`: whether nobody gets these alerts any more
@@ -858,17 +859,38 @@ that don't change too.
   less.
 - Each alert is followed from the moment it fires until it resolves, through the notifications
   Alertmanager would send. It is routed as in [`route`](#route). A receiver gets the alert if
-  one notification says that it fires.
+  a notification says that it fires, while it does.
 - An alert that is [inhibited](#inhibition) or muted at first is sent when that ends, if it
   still fires. It is lost if it resolves before that, or if the history ends.
 - An alert that resolves before the next notification of its group is lost too. That is up to
   `group_wait` for a new group and up to `group_interval` for one that exists, so a wider
   `group_by` can lose short alerts.
-- "Later" means later by a `group_interval` or more, because of an inhibition or a time
-  interval. Smaller differences depend only on when the group happens to be sent.
-- An alert that stops and fires again counts as two.
+- "Later" means later by a `group_interval` or more, because of an inhibition, a time interval
+  or an alert that [isn't new](#replay-not-new). Smaller differences depend only on when the
+  group happens to be sent.
+- An alert that stops and fires again counts as two. If it is back before the next notification
+  of its group, it never seemed to stop, and whoever got the first one has the second too.
 - A receiver without any integration, such as `null`, gets nothing, so no alert can lose it.
 - An empty old file means nothing was routed before, as in [`diff`](#diff).
+
+#### Alerts that aren't new { #replay-not-new }
+
+Alertmanager stays silent about an alert that comes back if the last notification still says
+that it fires. This happens when nobody was told that it had resolved:
+
+- it resolved while it was inhibited, or while the route was muted
+- the integration has no `send_resolved`, and other alerts of the group still fired
+
+```
+  DiskFilling  severity=warning, team=infra, instance=web-4  ·  1 alert
+    - infra-slack  not new, the last notification still said it fires
+    nobody gets it
+    at 2026-12-19 10:05 UTC
+```
+
+The receiver hears of the alert only when `repeat_interval` has passed. If it still fires then,
+it is listed as coming later, and if not, as lost. A shorter `repeat_interval` helps, and so does
+`send_resolved: true` in the second case.
 
 ### How many notifications you get { #replay-notifications }
 

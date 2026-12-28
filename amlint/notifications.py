@@ -13,7 +13,10 @@ Mirrors Alertmanager's dispatcher and notification pipeline:
     notification it sent for it. It sends another when an alert is new, when all alerts have
     resolved (or some, with send_resolved), or when repeat_interval has passed. That
     notification outlives the group: an alert that comes back before it was reported resolved
-    isn't new.
+    isn't new, so nobody is told until repeat_interval has passed.
+
+So a receiver gets an alert when a notification says that it fires, while it does. One that comes
+back before the next flush of its group never seemed to stop, and needs no other notification.
 
 A repeat_interval that is a multiple of group_interval ends just before the notification it
 counts from was delivered, since that took a moment. So the repeat waits for the next flush:
@@ -57,6 +60,7 @@ INHIBITED = "inhibited"
 MUTED = "muted"                    # during the route's mute_time_intervals
 INACTIVE = "inactive"              # outside the route's active_time_intervals
 RESOLVED = "resolved"              # it resolved before its group was flushed
+NOT_NEW = "not-new"                # the last notification still says that it fires, from before
 NO_INTEGRATION = "no-integration"  # nothing configured in it, such as a "null" receiver
 
 Key = Tuple[Tuple[str, str], ...]  # labels as a sorted tuple
@@ -111,7 +115,7 @@ class Fate:
     receiver: str
     group_interval: float  # of the route
     got: Optional[float] = None  # when the receiver was first told that it fires
-    held: Optional[Missed] = None  # what held it back at the first flush it was in
+    held: Optional[Missed] = None  # what held it back at the first flush that did
 
     @property
     def missed(self) -> Missed:
@@ -125,6 +129,8 @@ class _Sent:
     at: float
     firing: Set[Key]
     resolved: Set[Key]
+    # those of `firing` that have resolved since, at a flush that didn't say so
+    unheard: Set[Key] = field(default_factory=set)
 
 
 def integrations(cfg: dict) -> Dict[str, List[Integration]]:
@@ -218,9 +224,9 @@ class Notifier:
                 while arrived < len(members) and members[arrived][0].start <= at:
                     alert, fate = members[arrived]
                     held[alert.key] = members[arrived]
-                    if any(alert.key in s.firing and s.at + remember >= alert.start
-                           for s in sent.values()):
-                        fate.got = alert.start  # it hasn't heard that the alert had resolved
+                    if any(alert.key in s.firing and alert.key not in s.unheard
+                           and s.at + remember >= alert.start for s in sent.values()):
+                        fate.got = alert.start  # back before a flush: it never seemed to stop
                     arrived += 1
                 # When the next flush can differ from this one. The flushes before that send
                 # nothing, so they are skipped.
@@ -244,8 +250,6 @@ class Notifier:
                                 fate.held = inhibitions.why(key, at, opts.receiver)
                         elif alert.resolved > at:
                             firing[key] = alert
-                            if fate.got is None:
-                                fate.got = at
                         else:
                             resolved[key] = alert
                     for integration in self._integrations.get(opts.receiver, ()):
@@ -265,7 +269,18 @@ class Notifier:
                                     if integration.send_resolved else []))
                         if firing:
                             changes.append(last.at + min(repeat, remember))
-                held = {k: m for k, m in held.items() if m[0].resolved > at}
+                    for key in firing:
+                        _, fate = held[key]
+                        if fate.got is None:
+                            if any(key in s.firing and key not in s.unheard
+                                   for s in sent.values()):
+                                fate.got = at
+                            elif not fate.held:
+                                fate.held = Missed(opts.receiver, NOT_NEW)
+                gone = {k for k, (alert, _) in held.items() if alert.resolved <= at}
+                for s in sent.values():
+                    s.unheard |= gone & s.firing
+                held = {k: m for k, m in held.items() if k not in gone}
                 if not held:
                     break
                 changes.append(min(alert.resolved for alert, _ in held.values()))
