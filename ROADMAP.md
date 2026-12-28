@@ -29,8 +29,8 @@ will look like.
   inhibit rule that can mute alerts shows up among the routing changes.
 - **Routing at a given time.** "Who gets this alert at 3 am on a Sunday?" With
   `amlint route --at` and `time:` in the tests file.
-- **Typos in the tests file are errors.** Today `amlint test` ignores a key it doesn't know, so
-  a test with `inhibitted: true` passes.
+- **Typos in the tests file are errors.** A test with `inhibitted: true` fails, instead of
+  passing without checking anything.
 - **Slack previews.** See the message a template produces, in VS Code and the playground,
   before it's sent. amlint checks templates today but doesn't run them, so this needs a Go
   template evaluator.

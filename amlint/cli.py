@@ -3,6 +3,7 @@
 
 import argparse
 import difflib
+import glob
 import json
 import os
 import sys
@@ -108,15 +109,27 @@ def _basedir(path):
     return os.path.dirname(os.path.abspath(path)) if path != "-" else None
 
 
-def _read(path) -> str:
-    """Text of a file, or stdin for "-"; exits 2 if the file is missing."""
-    if path == "-":
-        return sys.stdin.read()
-    if not os.path.exists(path):
-        err_console.print(f"[red]File not found:[/red] {escape(str(path))}")
+def _read(path, newline=None) -> str:
+    """Text of a file, or stdin for "-"; exits 2 if it can't be read."""
+    try:
+        if path == "-":
+            return sys.stdin.read()
+        with open(path, newline=newline) as f:
+            return f.read()
+    except FileNotFoundError:
+        err_console.print(f"[red]File not found:[/red] {escape(str(path))}", soft_wrap=True)
         sys.exit(2)
-    with open(path) as f:
-        return f.read()
+    except UnicodeDecodeError:
+        why = "it isn't UTF-8 text"
+    except OSError as e:
+        why = e.strerror or str(e)
+        if os.path.isdir(path):
+            inside = sorted(glob.glob(os.path.join(glob.escape(path), "*.y*ml")))
+            why = "it's a directory. Name the file to read" + (
+                f", such as {inside[0]}" if inside else "") + "."
+    err_console.print(f"[red]Cannot read[/red] {escape(_display(path))}: {escape(why)}",
+                      soft_wrap=True)
+    sys.exit(2)
 
 
 def _read_yaml(path, content=None, loader=yaml.SafeLoader):
@@ -656,21 +669,54 @@ def _cmd_route(args) -> int:
 
 
 _TEST_ASSERTIONS = ("expect", "receiver", "receivers", "drop")
+_TEST_KEYS = ("name", "labels", "firing", "inhibited") + _TEST_ASSERTIONS
+
+
+class _Mapping(dict):
+    """A YAML mapping with the node it was read from, which knows the lines of its keys."""
+    node = None
+
+
+class _TestsLoader(yaml.SafeLoader):
+    def construct_yaml_map(self, node):
+        data = _Mapping()
+        data.node = node
+        yield data
+        data.update(self.construct_mapping(node))  # adds what the node merges with << to it
+
+
+_TestsLoader.add_constructor("tag:yaml.org,2002:map", _TestsLoader.construct_yaml_map)
 
 
 def _load_test_cases(path):
-    """The cases of a tests file: a top-level list, or a mapping with a 'tests:' list."""
-    doc = _read_yaml(path)
+    """The cases of a tests file: a top-level list, or a mapping with a 'tests:' list. Each comes
+    with what is wrong with its keys, or None."""
+    doc = _read_yaml(path, loader=_TestsLoader)
     cases = doc.get("tests") if isinstance(doc, dict) else doc
-    return cases if isinstance(cases, list) else None
+    if not isinstance(cases, list):
+        return None
+    return [(case, _unknown_test_key(path, case)) for case in cases]
+
+
+def _unknown_test_key(path, case):
+    """The error for the first key of a test case that amlint doesn't know, or None."""
+    if not isinstance(case, dict) or not set(case) - set(_TEST_KEYS):
+        return None
+    key = next(key for key, _ in case.node.value if key.value not in _TEST_KEYS)
+    close = difflib.get_close_matches(key.value.lower(), _TEST_KEYS, n=1)
+    hint = f", did you mean {close[0]}:?" if close else (
+        ". A case can have name:, labels:, firing:, inhibited: and one of "
+        + ", ".join(f"{k}:" for k in _TEST_ASSERTIONS))
+    return f"{_display(path)}:{key.start_mark.line + 1}: unknown key {key.value}:{hint}"
 
 
 def _test_error(name: str, labels: dict, error: str):
     return {"name": name, "labels": labels, "passed": False, "error": error}, []
 
 
-def _run_test_case(router, inhibitor, smap, i: int, case):
-    """(result, matches) of one case; matches is empty when the case is malformed."""
+def _run_test_case(router, inhibitor, smap, i: int, case, error=None):
+    """(result, matches) of one case; matches is empty when the case is malformed. `error` is
+    what is wrong with its keys."""
     if not isinstance(case, dict):
         return _test_error(f"test #{i + 1}", {},
                            "test case must be a mapping with labels: and expect:")
@@ -679,6 +725,8 @@ def _run_test_case(router, inhibitor, smap, i: int, case):
     if not isinstance(labels, dict):
         return _test_error(name, {}, "labels: must be a mapping of label names to values")
     labels = {str(k): _scalar(v) for k, v in labels.items()}
+    if error:
+        return _test_error(name, labels, error)
     asserted = [k for k in _TEST_ASSERTIONS if k in case]
     if len(asserted) > 1 or not asserted and "inhibited" not in case:
         return _test_error(name, labels, "test case must set exactly one of: expect, receiver, "
@@ -741,7 +789,7 @@ def _print_test_result(r: dict, config: str) -> None:
         return
     console.print(f"  [bold red]✗[/bold red]  {escape(r['name'])}")
     if "error" in r:
-        console.print(f"     [red]{escape(r['error'])}[/red]")
+        console.print(f"     [red]{escape(r['error'])}[/red]", soft_wrap=True)
     else:
         console.print(f"     [dim]labels:[/dim]    {escape(_format_labels(r['labels']))}")
         for alert in r["firing"]:
@@ -853,14 +901,14 @@ def _cmd_test(args) -> int:
         cases += part
 
     inhibitor = None
-    if any(isinstance(case, dict) and "firing" in case for case in cases):
+    if any(isinstance(case, dict) and "firing" in case for case, _ in cases):
         inhibitor = _inhibitor(cfg)
         if inhibitor is None:
             return 2
     coverage = args.coverage or args.fail_under is not None
     smap = loaded if coverage or inhibitor is not None else None
 
-    runs = [_run_test_case(router, inhibitor, smap, i, case) for i, case in enumerate(cases)]
+    runs = [_run_test_case(router, inhibitor, smap, i, *case) for i, case in enumerate(cases)]
     results = [r for r, _ in runs]
     cov = route_coverage(router, (matches for _, matches in runs)) if coverage else None
     below = (cov is not None and args.fail_under is not None
@@ -917,14 +965,7 @@ def _cmd_fix(args) -> int:
     out = err_console if args.diff or "-" in args.files else console
     changed = False
     for path in args.files:
-        if path == "-":
-            text = sys.stdin.read()
-        else:
-            if not os.path.exists(path):
-                err_console.print(f"[red]File not found:[/red] {escape(str(path))}")
-                return 2
-            with open(path, newline="") as f:
-                text = f.read()
+        text = _read(path, newline="")
         crlf = "\r\n" in text
         text = text.replace("\r\n", "\n")
         loaded = _load_input(path, text, **_input_options(args))

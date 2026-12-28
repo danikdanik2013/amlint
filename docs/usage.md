@@ -476,6 +476,16 @@ Each case has `labels:`, an optional `name:`, and exactly one of these assertion
 
 The cases can also sit under a top-level `tests:` key.
 
+A case with a key amlint doesn't know fails, so a typo can't switch off what the case checks:
+
+```
+  ✗  disk alerts are muted while their node is down
+     routing-tests.yml:4: unknown key inhibitted:, did you mean inhibited:?
+```
+
+For a remark, use a YAML comment. Keys next to a top-level `tests:` are free, for example for YAML
+anchors that several cases share.
+
 A failing case shows what differs, and which routes the alert matched. Had the second case
 said `expect: [infra-slack, pager]`:
 
@@ -1137,17 +1147,18 @@ use `--exit-zero` instead.
 | Command | `0` | `1` | `2` |
 |---------|-----|-----|-----|
 | `check` | No ERROR findings (WARN and INFO pass unless `--strict`) | An ERROR finding, or a WARN with `--strict` | Input can't be read (see below) |
-| `diff` | No new findings | A new finding | Input can't be read |
+| `diff` | No new findings | A new finding, or with `--fail-on-lost` an alert that loses a receiver | Input can't be read, or with `--fail-on-lost` the routing can't be compared |
 | `replay` | No alert loses a receiver | An alert loses a receiver | Input can't be read, a config can't be simulated, or there is no alert history |
-| `test` | Every case passes and coverage meets `--fail-under` | A case fails, or coverage is below `--fail-under` | Input can't be read, the config can't be simulated, or the tests file isn't a list of cases |
+| `test` | Every case passes and coverage meets `--fail-under` | A case fails or has an unknown key, or coverage is below `--fail-under` | Input can't be read, the config can't be simulated, or the tests file isn't a list of cases |
 | `route` | The alert was routed, delivered or not | — | Input can't be read, the config can't be simulated, or a label isn't `label=value` |
 | `tree` | Always, findings or not | — | No root route, or input can't be read |
 | `fix` | Done, or with `--diff`, nothing to change | With `--diff`: something to change | Input can't be read |
 
-"Input can't be read" means: file not found, YAML that doesn't parse, a file that isn't an
-Alertmanager config in the format given or detected, or, for `check --rules`, a glob that
-matches no files or a rule file that can't be read. `--exit-zero` turns `1` into `0`, but
-not `2`.
+"Input can't be read" means: file not found or not readable, a directory instead of a file, YAML
+that doesn't parse, a file that isn't an Alertmanager config in the format given or detected, or,
+for `check --rules`, a glob that matches no files or a rule file that can't be read. `--exit-zero`
+turns `1` into `0`, but not `2`. To check a whole directory, use a glob:
+`amlint check k8s/*.yml`.
 
 ### Annotate the PR diff { #github-annotations }
 

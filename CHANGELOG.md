@@ -35,7 +35,17 @@
   Action has the same as `fail-on-lost`. Without it, `diff` and the PR comment only say how many
   changes lose one.
 
+### Changed
+- `amlint test` fails a case that has a key it doesn't know, with the line and the key you
+  probably meant. Until now it ignored the key, so a case with `inhibitted: true` passed without
+  checking the inhibition. **Tests that pass today can fail after the update**: correct the key,
+  or turn a remark such as `description:` into a YAML comment.
+
 ### Fixed
+- A directory, a file you may not read or one that isn't UTF-8 text ended every command with a
+  Python traceback and exit code `1`, the code for findings. Now amlint says what is wrong and
+  exits `2`. For a directory it names a file in it: `amlint check k8s` suggests
+  `k8s/alertmanager.yml`.
 - Editor docs: Cursor, VSCodium and Gitpod get the VS Code extension from
   [Open VSX](https://open-vsx.org/extension/dpyly/amlint). The docs still said it wasn't
   there and sent you to a `.vsix` from a workflow run.
