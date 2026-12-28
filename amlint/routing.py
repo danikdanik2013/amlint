@@ -251,6 +251,14 @@ def _match_partial(route: _Route, labels: Mapping[str, str], unknown: FrozenSet[
     return found or [RouteMatch(trail, route.opts)]
 
 
+@dataclass
+class Detour:
+    """Why an alert doesn't end at a route."""
+    route: str
+    failed: List[Tuple[str, int]]  # matchers it doesn't match, there or above: route and position
+    taken_by: Optional[str]  # if it matches all: a route before this one, or below it, takes it
+
+
 class Router:
     """A parsed route tree. Raises RoutingError for trees Alertmanager would not load."""
 
@@ -285,6 +293,29 @@ class Router:
         """match() for an alert known only in part: the labels named in `unknown` may have
         any value. None when the routes reached depend on one of them."""
         return _match_partial(self._root, _labels(labels), frozenset(unknown), ())
+
+    def detours(self, labels: Mapping[str, object], receiver: str) -> List["Detour"]:
+        """Why an alert with these labels doesn't end at the routes of `receiver`, one for each
+        such route that it doesn't reach. The ones it comes closest to are first."""
+        alert = _labels(labels)
+        found: List[Detour] = []
+
+        def visit(route: _Route, failed: List[Tuple[str, int]], taken_by: Optional[str]) -> None:
+            failed = failed + [(route.path, i) for i, m in enumerate(route.matchers)
+                               if not _matches([m], alert)]
+            deeper = taken = None
+            for child in route.routes:
+                visit(child, failed, taken_by or taken)
+                if not failed and not taken and _match(child, alert, ()):
+                    deeper = deeper or child.path
+                    if not child.continue_:
+                        taken = child.path
+            if route.opts.receiver == receiver and (failed or taken_by or deeper):
+                found.append(Detour(route.path, failed,
+                                    None if failed else taken_by or deeper))
+
+        visit(self._root, [], None)
+        return sorted(found, key=lambda d: len(d.failed))
 
     def _paths(self) -> Iterator[Tuple[List[_Matcher], _Route]]:
         """Every route, with the matchers an alert has to pass to get there."""

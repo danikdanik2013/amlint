@@ -13,6 +13,7 @@ amlint test alertmanager.yml routing-tests.yml               # run your routing 
 amlint diff main.yml alertmanager.yml                        # what does this change break or reroute?
 amlint replay main.yml alertmanager.yml --prometheus http://prometheus:9090   # and for the alerts that really fired?
 amlint diff http://alertmanager:9093 alertmanager.yml        # is this what Alertmanager runs?
+amlint why http://alertmanager:9093 alertname=DiskFull       # this alert fires, so why no page?
 ```
 
 | Command | Use it to |
@@ -23,6 +24,7 @@ amlint diff http://alertmanager:9093 alertmanager.yml        # is this what Aler
 | [`test`](#test) | run routing unit tests from a file |
 | [`diff`](#diff) | compare two configs: new and fixed findings, and alerts that now go elsewhere |
 | [`replay`](#replay) | see which alerts that really fired would reach other receivers under a new config |
+| [`why`](#why) | see what keeps an alert that fires now from its receivers |
 | [`fix`](#fix) | rewrite deprecated syntax (`match:`, `source_match:`, ...) in place |
 | [`list`](#list), [`explain`](#explain) | see every check, or read about one |
 | [`init`](#init) | print a minimal valid config to start from |
@@ -990,6 +992,93 @@ amlint diff http://alertmanager:9093 alertmanager.yml --format json \
   | jq -e '.routing.changes + .routing.inhibition == []'
 ```
 
+## Find out why nobody was paged { #why }
+
+An alert fires, but no message comes. `why` asks the running Alertmanager for the alert, and shows
+its route and what holds it back:
+
+```bash
+amlint why http://alertmanager:9093 alertname=ReplicationLag
+```
+
+```
+  Alert   alertname=ReplicationLag, cluster=eu-1, severity=critical, team=db
+  Firing  since Monday 2026-12-28 16:46 UTC, for 1h 6m
+
+  Inhibited  by inhibit_rules[0] (http://alertmanager:9093, line 40) while alertname=ClusterDown, cluster=eu-1, severity=critical fires
+
+  route → route.routes[0]   db-pager
+  route → route.routes[1]   db-slack
+
+  Nobody is notified while it is inhibited.
+```
+
+It finds:
+
+- a **silence**: until when, who made it, and its comment
+- an **inhibition**: the rule, and the alert that inhibits this one
+- a **time interval** of the route: `muted by nights`, or `outside business-hours`
+- a receiver with **no integration**
+- an alert that is **too new**: Alertmanager still waits for `group_wait` or `group_interval`
+
+If nothing holds the alert back, Alertmanager sent it, or tried to. Look for errors in its log, or at
+its metric `alertmanager_notifications_failed_total`.
+
+Give at least one label. Several alerts with the same answer are shown as one.
+
+**It went to somebody else.** Add the receiver you expected, and `why` explains each route that leads
+there:
+
+```bash
+amlint why http://alertmanager:9093 alertname=SlowQueries --receiver db-pager
+```
+
+```
+  Alert   alertname=SlowQueries, cluster=eu-2, severity=warning, team=db
+  Firing  since Monday 2026-12-28 16:29 UTC, for 1h 23m
+
+  route → route.routes[1]   db-slack   notified, again every 4h
+
+  Nothing holds it back.
+  If the first message never came, Alertmanager couldn't deliver it. See its log, or its metric alertmanager_notifications_failed_total.
+
+  Why not db-pager
+    route.routes[0]  ·  http://alertmanager:9093, line 24
+      needs severity="critical", but the alert has severity=warning
+```
+
+**There is no such alert.** Then `why` exits `1` and shows the closest ones, since a label often has
+another value than you think:
+
+```
+  No alert with these labels fires in http://alertmanager:9093.
+
+  The closest ones:
+    alertname=SlowQueries, cluster=eu-2, severity=warning, team=db  has severity=warning
+```
+
+**Options**
+
+| Flag | What it does |
+|------|--------------|
+| `--receiver NAME` | Also show why the alert isn't routed to this receiver |
+| `--header 'NAME: VALUE'`, `--http-config FILE` | A login or a tenant, [as for the other commands](#running) |
+| `--format json` | JSON output. `text` is the default |
+
+**Good to know**
+
+- Alertmanager only knows alerts that fire now. For last night's alert, use [`replay`](#replay). It
+  can't see past silences.
+- `why` tells what holds the alert back now. A silence that has ended doesn't show, and neither does
+  a message that was sent before a silence began.
+- Silences and inhibitions come from Alertmanager. Routes and time intervals come from amlint's
+  simulation of the config that Alertmanager runs.
+- `why` only reads. It doesn't change silences or alerts.
+- `--format json` gives the `alerts`, each with its `labels`, `starts_at`, `silenced_by`,
+  `inhibited_by`, `routes` (each with what `held` it back, and whether the alert is `new`), the
+  `notified` receivers, and how many `similar` alerts have the same answer. `--receiver` adds
+  `not_routed`. With no such alert, `closest` has the ones that come near.
+
 ## Replay the alerts that really fired { #replay }
 
 `diff` shows which alerts *could* go somewhere else. `replay` shows which ones *would have*:
@@ -1321,6 +1410,7 @@ use `--exit-zero` instead.
 | `replay` | No alert loses a receiver | An alert loses a receiver | Input can't be read, a config can't be simulated, or there is no alert history |
 | `test` | Every case passes and coverage meets `--fail-under` | A case fails or has an unknown key, or coverage is below `--fail-under` | Input can't be read, the config can't be simulated, or the tests file isn't a list of cases |
 | `route` | The alert was routed, delivered or not | — | Input can't be read, the config can't be simulated, or a label isn't `label=value` |
+| `why` | The alert fires, notified or not | No alert with these labels fires | Alertmanager can't be read, its config can't be simulated, a label isn't `label=value`, or there is no such receiver |
 | `tree` | Always, findings or not | — | No root route, or input can't be read |
 | `fix` | Done, or with `--diff`, nothing to change | With `--diff`: something to change | Input can't be read |
 

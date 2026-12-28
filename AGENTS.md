@@ -19,14 +19,15 @@ newer syntax or add dependencies casually.
 
 | Path | What lives there |
 |---|---|
-| `amlint/cli.py` | argparse CLI: `check`, `diff`, `replay`, `tree`, `route`, `test`, `init`, `list`, `explain`, `lsp`, and the output formats |
+| `amlint/cli.py` | argparse CLI: `check`, `diff`, `replay`, `tree`, `route`, `why`, `test`, `init`, `list`, `explain`, `lsp`, and the output formats |
 | `amlint/linter.py` | every check (`check_*` functions) and `lint()`, which runs them |
 | `amlint/explains.py` | `amlint explain` text per check code, `ALSO_CAUGHT_BY_AMTOOL`, and each check's docs page (`_DOCS_PAGES`) |
 | `amlint/lsp.py` | `amlint lsp`: the language server (diagnostics, hover on routes, quick fixes), standard library only |
 | `amlint/routing.py` | the Alertmanager routing and inhibition simulation behind `route`, `test` and `diff` |
 | `amlint/history.py`, `amlint/replay.py` | `amlint replay`: the alerts that fired, from Prometheus' HTTP API or an exported file, and who gets each under two configs |
 | `amlint/markdown.py`, `amlint/replay_markdown.py` | `--format markdown` of `diff` and `replay`, the reports for a PR comment |
-| `amlint/live.py` | the config a running Alertmanager has loaded, when a command gets its address in place of a file |
+| `amlint/live.py` | the API of a running Alertmanager: the config it has loaded, when a command gets its address in place of a file, and the alerts that fire |
+| `amlint/why.py` | `amlint why`: what keeps the alerts of a running Alertmanager from their receivers |
 | `amlint/httpconfig.py` | requests to Prometheus and Alertmanager and their login: `--header`, and the `--http-config` file, read the way amtool and promtool read it |
 | `amlint/notifications.py` | grouping, timings and the notification log, simulated over time: who gets each alert in `replay`, when, and the notification counts |
 | `amlint/implication.py` | matcher implication for `shadowed-route` and `inhibition.py` |

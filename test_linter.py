@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import textwrap
+from datetime import datetime, timedelta, timezone
 
 import pytest
 import yaml
@@ -6446,13 +6447,15 @@ templates: [templates/*.tmpl]
 
 
 class _FakeAlertmanager:
-    """GET /api/v2/status, below `prefix`, for requests that have the headers in `needs`."""
+    """GET /api/v2/status, /alerts and /silences, below `prefix`, for requests that have the
+    headers in `needs`."""
 
     def __init__(self):
         import http.server
         import threading
         self.config, self.prefix, self.needs, self.requests = _RUNNING, "", {}, []
         self.answer = None  # (status, body) instead of the config
+        self.alerts, self.silences = [], []
         fake = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -6462,6 +6465,10 @@ class _FakeAlertmanager:
                     "original": fake.config}, "versionInfo": {}})
                 if any(self.headers.get(k) != v for k, v in fake.needs.items()):
                     status, body = 401, "who are you?"
+                elif self.path == fake.prefix + "/api/v2/alerts":
+                    body = json.dumps(fake.alerts)
+                elif self.path == fake.prefix + "/api/v2/silences":
+                    body = json.dumps(fake.silences)
                 elif self.path != fake.prefix + "/api/v2/status":
                     status, body = 404, "404 page not found"
                 elif fake.answer:
@@ -6685,3 +6692,278 @@ def test_running_alertmanager_that_is_down(running, capsys):
     code, _, err = _main(capsys, "check", running.url)
     assert code == 2 and err == (f"Cannot read the running config: can't reach Alertmanager at "
                                  f"{running.url}: Connection refused\n")
+
+
+# ── amlint why ───────────────────────────────────────────────────────
+
+_WHY = """\
+route:
+  receiver: default
+  routes:
+    - receiver: pager
+      matchers: [team="db", severity="critical"]
+      continue: true
+    - receiver: night
+      matchers: [team="db"]
+      mute_time_intervals: [always]
+      continue: true
+    - receiver: chat
+      matchers: [team=~"db|web"]
+      routes:
+        - receiver: nobody
+          matchers: [severity="info"]
+    - receiver: pager
+      matchers: [team="web"]
+inhibit_rules:
+  - source_matchers: [alertname="Down"]
+    target_matchers: [severity="warning"]
+    equal: [team]
+time_intervals:
+  - name: always
+    time_intervals: [{times: [{start_time: "00:00", end_time: "24:00"}]}]
+receivers:
+  - {name: default, webhook_configs: [{url: "http://a"}]}
+  - {name: pager, webhook_configs: [{url: "http://a"}]}
+  - {name: night, webhook_configs: [{url: "http://a"}]}
+  - {name: chat, webhook_configs: [{url: "http://a"}]}
+  - {name: nobody}
+"""
+
+
+@pytest.fixture
+def firing(running):
+    """Adds an alert to the running Alertmanager, that started `ago` seconds ago."""
+    running.config = _WHY
+
+    def fire(ago=7200, silenced=(), inhibited=(), **labels):
+        start = datetime.now(timezone.utc) - timedelta(seconds=ago)
+        alert = {"labels": labels, "fingerprint": f"f{len(running.alerts)}",
+                 "startsAt": start.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+                 "status": {"state": "active", "silencedBy": list(silenced),
+                            "inhibitedBy": list(inhibited), "mutedBy": []}}
+        running.alerts.append(alert)
+        return alert["fingerprint"]
+    return fire
+
+
+def _why(capsys, running, *argv):
+    code, out, err = _main(capsys, "why", running.url, *argv, "--format", "json")
+    assert err == ""
+    return code, json.loads(out)
+
+
+def test_why_shows_each_route_and_what_holds_it_back(running, firing, capsys):
+    firing(alertname="Lag", team="db", severity="info")
+    code, doc = _why(capsys, running, "alertname=Lag")
+    [alert] = doc["alerts"]
+    assert code == 0 and alert["labels"] == {"alertname": "Lag", "team": "db", "severity": "info"}
+    assert alert["silenced_by"] == [] == alert["inhibited_by"] == alert["notified"]
+    assert [(r["path"][-1], r["receiver"], r["held"]) for r in alert["routes"]] == [
+        ("route.routes[1]", "night", {"reason": "muted", "time_intervals": ["always"]}),
+        ("route.routes[2].routes[0]", "nobody",
+         {"reason": "no-integration", "time_intervals": []}),
+    ]
+    code, out, _ = _main(capsys, "why", running.url, "alertname=Lag")
+    assert code == 0
+    assert "Firing  since " in out and " UTC, for 2h\n" in out
+    assert "route → route.routes[1]                               night    muted by always\n" in out
+    assert "route → route.routes[2] → route.routes[2].routes[0]   nobody   no integration\n" in out
+    assert "Nobody is notified" in out
+
+
+def test_why_silenced(running, firing, capsys):
+    end = datetime.now(timezone.utc) + timedelta(hours=3, seconds=30)
+    running.silences = [{"id": "s1", "createdBy": "ann", "comment": "deploy [db]",
+                         "endsAt": end.isoformat().replace("+00:00", "Z")}]
+    firing(alertname="Lag", team="db", severity="critical", silenced=["s1", "gone"])
+    code, doc = _why(capsys, running, "team=db")
+    [alert] = doc["alerts"]
+    assert code == 0 and alert["notified"] == []
+    assert [(s["id"], s["created_by"], s["comment"]) for s in alert["silenced_by"]] == [
+        ("s1", "ann", "deploy [db]"), ("gone", "", "")]
+    assert alert["silenced_by"][0]["ends_at"][:16] == end.isoformat()[:16]
+    _, out, _ = _main(capsys, "why", running.url, "team=db")
+    assert f"until {end:%A %Y-%m-%d %H:%M} UTC, for another 3h, by ann: deploy [db]\n" in out
+    assert "Nobody is notified while it is silenced." in out
+
+
+def test_why_asks_for_silences_only_when_there_are_some(running, firing, capsys):
+    firing(alertname="Lag", team="db")
+    _why(capsys, running, "team=db")
+    assert [path for path, _ in running.requests] == ["/api/v2/status", "/api/v2/alerts"]
+
+
+def test_why_inhibited(running, firing, capsys):
+    down = firing(alertname="Down", team="db", severity="critical")
+    firing(alertname="Lag", team="db", severity="warning", inhibited=[down])
+    code, doc = _why(capsys, running, "alertname=Lag")
+    [alert] = doc["alerts"]
+    assert code == 0 and alert["notified"] == []
+    assert alert["inhibited_by"] == [{
+        "rule": "inhibit_rules[0]", "line": 19, "column": 5,
+        "source": {"alertname": "Down", "team": "db", "severity": "critical"}}]
+    _, out, _ = _main(capsys, "why", running.url, "alertname=Lag")
+    assert (f"by inhibit_rules[0] ({running.url}, line 19) while alertname=Down, team=db, "
+            f"severity=critical fires\n") in out
+    assert "Nobody is notified while it is inhibited." in out
+    # the other alert ended, and Alertmanager doesn't return it any more
+    firing(alertname="Late", team="db", severity="warning", inhibited=["gone"])
+    _, doc = _why(capsys, running, "alertname=Late")
+    assert doc["alerts"][0]["notified"] == [] and doc["alerts"][0]["inhibited_by"] == [
+        {"rule": None, "line": None, "column": None, "source": {}}]
+    _, out, _ = _main(capsys, "why", running.url, "alertname=Late")
+    assert "Inhibited  by an alert that has just ended\n" in out
+
+
+def test_why_nothing_holds_it_back(running, firing, capsys):
+    firing(alertname="Lag", team="web", severity="critical")
+    code, out, _ = _main(capsys, "why", running.url, "alertname=Lag")
+    assert code == 0 and "chat   notified, again every 4h" in out
+    assert "Nothing holds it back" in out and "alertmanager_notifications_failed_total" in out
+    running.alerts.clear()
+    firing(alertname="Lag", team="web", ago=20)
+    _, out, _ = _main(capsys, "why", running.url, "alertname=Lag")
+    assert "chat   soon: within 30s (group_wait), or 5m (group_interval) if its group was " \
+           "already sent" in out
+
+
+def test_why_not_this_receiver(running, firing, capsys):
+    firing(alertname="Lag", team="web", severity="warning")
+    code, doc = _why(capsys, running, "alertname=Lag", "--receiver", "pager")
+    [alert] = doc["alerts"]
+    assert code == 0 and alert["not_routed"] == [
+        {"route": "route.routes[3]", "line": 16, "column": 7, "failed": [],
+         "taken_by": "route.routes[2]"},
+        {"route": "route.routes[0]", "line": 4, "column": 7, "taken_by": None, "failed": [
+            {"route": "route.routes[0]", "matcher": 'team="db"', "value": "web"},
+            {"route": "route.routes[0]", "matcher": 'severity="critical"', "value": "warning"}]},
+    ]
+    _, out, _ = _main(capsys, "why", running.url, "alertname=Lag", "--receiver", "pager")
+    assert "route.routes[2] takes the alert first, and has no continue: true" in out
+    assert 'needs team="db", but the alert has team=web' in out
+    # a receiver above the route that takes the alert
+    _, doc = _why(capsys, running, "alertname=Lag", "--receiver", "default")
+    assert [(d["route"], d["taken_by"]) for d in doc["alerts"][0]["not_routed"]] == [
+        ("route", "route.routes[2]")]
+    # a route below one that doesn't match, and a label that the alert lacks
+    running.alerts.clear()
+    firing(alertname="Lag")
+    _, doc = _why(capsys, running, "alertname=Lag", "--receiver", "nobody")
+    assert doc["alerts"][0]["not_routed"][0]["failed"] == [
+        {"route": "route.routes[2]", "matcher": 'team=~"db|web"', "value": None},
+        {"route": "route.routes[2].routes[0]", "matcher": 'severity="info"', "value": None}]
+    _, out, _ = _main(capsys, "why", running.url, "alertname=Lag", "--receiver", "nobody")
+    assert 'route.routes[2] needs team=~"db|web", but the alert has no team' in out
+    # the receiver gets it
+    _, doc = _why(capsys, running, "alertname=Lag", "--receiver", "default")
+    assert doc["alerts"][0]["not_routed"] == [] and doc["alerts"][0]["notified"] == ["default"]
+
+
+def test_detours_explain_every_route_that_an_alert_misses():
+    """On random trees: a route of the receiver is either reached or explained, and each part of
+    the explanation is true."""
+    import random
+
+    from amlint.routing import Router, _match, _matches
+    rng = random.Random(9)
+
+    def tree(depth):
+        node = {"receiver": rng.choice("xyz")} if depth == 0 or rng.random() < 0.6 else {}
+        if depth:
+            node["matchers"] = [f'{rng.choice("ab")}="{rng.choice("12")}"'
+                                for _ in range(rng.randrange(3))]
+            node["continue"] = rng.random() < 0.4
+        if depth < 3:
+            node["routes"] = [tree(depth + 1) for _ in range(rng.randrange(4))]
+        return node
+    reasons = set()
+    for _ in range(400):
+        router = Router(tree(0))
+        routes = {r.path: (conj, r) for conj, r in router._paths()}
+        labels = {n: rng.choice("12") for n in "ab" if rng.random() < 0.8}
+        matches = router.match(labels)
+        ends = {m.path[-1] for m in matches}
+        for receiver in "xyz":
+            detours = router.detours(labels, receiver)
+            mine = {p for p, (_, r) in routes.items() if r.opts.receiver == receiver}
+            assert sorted(d.route for d in detours) == sorted(mine - ends)
+            for d in detours:
+                conj, route = routes[d.route]
+                assert bool(d.failed) == (not _matches(conj, labels)) == (d.taken_by is None)
+                for path, i in d.failed:
+                    assert (d.route + ".").startswith(path + ".")
+                    assert not _matches([routes[path][1].matchers[i]], labels)
+                if d.taken_by:  # it matches, and the alert goes through it
+                    assert any(d.taken_by in m.path for m in matches)
+                    below = d.taken_by.startswith(d.route + ".")
+                    assert below or not routes[d.taken_by][1].continue_
+                    assert _match(routes[d.taken_by][1], labels, ())
+                    reasons.add("below" if below else "before")
+                else:
+                    reasons.add("above" if d.failed[0][0] != d.route else "itself")
+    assert reasons == {"below", "before", "above", "itself"}
+
+
+def test_why_unknown_receiver(running, firing, capsys):
+    firing(alertname="Lag")
+    code, out, err = _main(capsys, "why", running.url, "alertname=Lag", "--receiver", "pagr")
+    assert (code, out) == (2, "") and err == (
+        "No receiver 'pagr' in the running config. Did you mean 'pager'?\n")
+    running.config = _WHY + "  - {name: spare}\n"
+    code, out, _ = _main(capsys, "why", running.url, "alertname=Lag", "--receiver", "spare")
+    assert code == 0 and "No route leads to spare." in out
+
+
+def test_why_folds_alerts_with_the_same_answer(running, firing, capsys):
+    for i in range(4):
+        firing(alertname="Lag", team="web", instance=f"web-{i}", ago=7200 - i * 60)
+    firing(alertname="Lag", team="db", severity="info", ago=9000)
+    code, doc = _why(capsys, running, "alertname=Lag")
+    # the ones nobody gets come first, then the latest
+    assert [(a["labels"]["team"], a["similar"]) for a in doc["alerts"]] == [("db", 0), ("web", 3)]
+    assert doc["alerts"][1]["labels"]["instance"] == "web-3"
+    _, out, _ = _main(capsys, "why", running.url, "alertname=Lag")
+    assert "and 3 more alerts with the same answer" in out
+    # one that has just started may not be sent yet, so its answer is another
+    firing(alertname="Lag", team="web", ago=5)
+    _, doc = _why(capsys, running, "alertname=Lag", "team=web")
+    assert [(a["similar"], [r["new"] for r in a["routes"]]) for a in doc["alerts"]] == [
+        (0, [True]), (3, [False])]
+
+
+def test_why_no_such_alert(running, firing, capsys):
+    firing(alertname="ReplicationLag", team="db", severity="warning")
+    firing(alertname="ReplicationLag", team="web", severity="warning")
+    firing(alertname="Down", team="db", severity="critical")
+    code, doc = _why(capsys, running, "alertname=ReplicationLag", "team=db", "severity=critical")
+    assert code == 1 and doc["alerts"] == []
+    assert [(c["labels"]["alertname"], c["differs"]) for c in doc["closest"]] == [
+        ("ReplicationLag", ["severity"])]
+    _, doc = _why(capsys, running, "alertname=X", "team=web")
+    assert [(c["labels"]["team"], c["differs"]) for c in doc["closest"]] == [
+        ("web", ["alertname"])]
+    code, out, _ = _main(capsys, "why", running.url, "alertname=ReplicationLag", "env=prod")
+    assert code == 1 and "No alert with these labels fires" in out
+    assert "alertname=ReplicationLag, team=db, severity=warning  has no env" in out
+    code, out, _ = _main(capsys, "why", running.url, "alertname=ReplicationLagg")
+    assert code == 1 and "Did you mean alertname=ReplicationLag?" in out
+    running.alerts.clear()
+    code, out, _ = _main(capsys, "why", running.url, "alertname=X")
+    assert code == 1 and "No alert fires there at all" in out
+
+
+def test_why_bad_input(running, capsys):
+    code, _, err = _main(capsys, "why", "alertmanager.yml", "a=b")
+    assert code == 2 and err.startswith("Cannot ask alertmanager.yml: amlint why needs the address")
+    code, _, err = _main(capsys, "why", running.url, "severity")
+    assert code == 2 and "Invalid label 'severity'" in err
+    assert _main(capsys, "why", running.url)[0] == 2
+    running.alerts = {"error": "x"}
+    code, _, err = _main(capsys, "why", running.url, "a=b")
+    assert code == 2 and err == (
+        f"Cannot read the alerts: {running.url} didn't answer like Alertmanager's API\n")
+    running.needs = {"X-Scope-OrgID": "team-a"}
+    code, _, err = _main(capsys, "why", running.url, "a=b")
+    assert code == 2 and "see --header and --http-config" in err
+    running.alerts = []
+    assert _main(capsys, "why", running.url, "a=b", "--header", "X-Scope-OrgID: team-a")[0] == 1
