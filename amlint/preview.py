@@ -175,6 +175,9 @@ def _data(receiver: str, group: Dict[str, str], alerts: List[Firing], external_u
 
 # ── The message ────────────────────────────────────────────────────────
 
+_BROKEN_BYTE = re.compile("[\udc80-\udcff]")  # one that isn't UTF-8, see govalues.from_bytes
+
+
 class _Fields:
     """notify.TmplText: after a field that fails, every other one is empty."""
 
@@ -191,7 +194,7 @@ class _Fields:
             return ""
         if result.error:
             self.message.failed = name, str(result.error)
-        return result.text
+        return _BROKEN_BYTE.sub("\ufffd", result.text)  # as the JSON for Slack has it
 
 
 def _slack(entry: dict, text: _Fields) -> dict:

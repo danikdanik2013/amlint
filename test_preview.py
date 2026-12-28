@@ -98,7 +98,10 @@ def test_what_amlint_does_not_run():
 
 
 def test_older_versions():
+    assert render(r'{{ toJson "\xffz" }}') == '"\ufffdz"'
     with target.scope():
+        target.use(target.Target((0, 34)))
+        assert render(r'{{ toJson "\xffz" }}') == r'"\ufffdz"'
         target.use(target.Target((0, 31)))
         assert "can't evaluate field NotificationReason" in render("{{ .NotificationReason }}")
         assert "Join" in render('{{ .CommonLabels.Names.Join "," }}')
@@ -163,6 +166,12 @@ def test_messages(cfg, capsys):
     assert second["payload"]["attachments"][0]["title"] == \
         "[FIRING:1] DiskFull (db-1 critical db)"
     assert first["failed"] is None and first["cannot_run"] == {} and doc["others"] == []
+
+
+def test_a_byte_that_is_not_utf_8(cfg, capsys):
+    cfg.write_text(CONFIG.replace("{{ .Annotations.summary }};", r'{{ "\xff" }}'))
+    first = preview(capsys, cfg, "alertname=X", "team=db")["messages"][0]
+    assert first["payload"]["attachments"][0]["text"] == "\ufffd"
 
 
 def test_other_integrations_have_no_preview(cfg, capsys):

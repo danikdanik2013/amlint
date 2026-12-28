@@ -465,8 +465,10 @@ _JSON_ESCAPE = re.compile("[<>&\u2028\u2029\udc80-\udcff]")
 
 def json_string(text: str) -> str:
     """A string as json.Marshal writes it: <, > and & escaped as well."""
+    # a byte that isn't UTF-8: Alertmanager 0.35 is built with Go 1.27, which doesn't escape it
+    broken = "\\ufffd" if current().lacks(35) else "\ufffd"
     return _JSON_ESCAPE.sub(
-        lambda hit: "\\ufffd" if hit[0] >= "\udc80" else f"\\u{ord(hit[0]):04x}",
+        lambda hit: broken if hit[0] >= "\udc80" else f"\\u{ord(hit[0]):04x}",
         json.dumps(text, ensure_ascii=False))
 
 

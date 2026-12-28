@@ -43,7 +43,7 @@ What this means for you:
 | **A [running config](usage.md#running)** | `amlint diff` shows no change between a file and the Alertmanager that loaded it, and `amlint check` finds nothing there that it doesn't find in the file | the config from `GET /api/v2/status`, after each generated file is loaded |
 | **[`amlint why`](usage.md#why)** | what holds each alert back from each receiver | `mutedBy`, `silencedBy` and `inhibitedBy` from `GET /api/v2/alerts/groups`, for one config with every combination |
 | **[Templates](usage.md#preview)** | the text of about 2,300 expressions, with every function, loops, times, `printf` and errors | `amtool template render` with the same alerts |
-| **[Slack messages](usage.md#preview)** | the `payload` of `amlint preview --format json`, for 14 receivers that also have templates that fail | the requests a running `alertmanager` posts to a fake Slack, for firing and resolved alerts |
+| **[Slack messages](usage.md#preview)** | the `payload` of `amlint preview --format json`, for 15 receivers that also have templates that fail | the requests a running `alertmanager` posts to a fake Slack, for firing and resolved alerts |
 | **`send_resolved` defaults** | whether each kind of integration sends resolved alerts | the loaded config from `GET /api/v2/status` |
 
 The inhibition test also compares each alert's receivers from the API, which is a second,

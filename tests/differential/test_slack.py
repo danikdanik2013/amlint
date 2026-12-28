@@ -277,6 +277,7 @@ SLACK = {
         "{{ range .Alerts }}{{ .Fingerprint }} {{ .Status }} {{ .StartsAt }} {{ .EndsAt }} "
         "{{ .Labels }} {{ .Annotations }} {{ .GeneratorURL }}\n{{ end }}{{ .GroupLabels }}"
         " {{ .CommonLabels }} {{ .CommonAnnotations }}")},
+    "bytes": {"title": r'x{{ "\xff" }}y', "text": r'{{ toJson "\xff" }}{{ "\xd0" }}'},
     "json": {"text": '{{ .Alerts | toJson }}{{ .NotificationReason }}', "send_resolved": True},
 }
 
