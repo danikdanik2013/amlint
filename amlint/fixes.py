@@ -42,7 +42,7 @@ def _config_node(text: str, fmt: str) -> Optional[MappingNode]:
         return None
     node: Optional[Node] = nodes[0]
     if fmt == "helm":
-        node = _value(_value(node, "alertmanager"), "config")
+        node = _value(_value(node, "alertmanager") or node, "config")
     return node if isinstance(node, MappingNode) else None
 
 

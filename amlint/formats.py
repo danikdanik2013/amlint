@@ -52,6 +52,9 @@ OPERATOR_VERSION = "v0.94.1"
 # The helm format follows kube-prometheus-stack 92.10.1: values.yaml and
 # templates/alertmanager/secret.yaml.
 CHART_VERSION = "92.10.1"
+# The alertmanager chart, on its own and as a part of the prometheus chart: values.yaml and
+# templates/configmap.yaml.
+ALERTMANAGER_CHART_VERSION = "2.6.1"
 
 # Where the operator mounts the config Secret's keys, so where its template files are.
 _CONFIG_DIR = "/etc/alertmanager/config"
@@ -83,6 +86,15 @@ _CHART_DEFAULT = {
     },
     "receivers": [{"name": "null"}],
     "templates": ["/etc/alertmanager/config/*.tmpl"],
+}
+
+# The same for the alertmanager chart.
+_ALERTMANAGER_CHART_DEFAULT = {
+    "global": {},
+    "templates": ["/etc/alertmanager/*.tmpl"],
+    "receivers": [{"name": "default-receiver"}],
+    "route": {"group_wait": "10s", "group_interval": "5m", "receiver": "default-receiver",
+              "repeat_interval": "3h"},
 }
 
 
@@ -305,7 +317,7 @@ class Loaded:
     def foreign(self, where: str) -> bool:
         """Whether a key in `cfg` comes from something other than an Alertmanager config, which has
         keys of its own: Grafana's files, the operator's resources, the `enabled` switch that the
-        prometheus chart has next to the config and leaves out of it."""
+        alertmanager chart has next to the config and leaves out of it."""
         return (self.format == "grafana" or self._region.foreign(where)
                 or where == "enabled" and self.format in ("helm", "alertmanagerconfig"))
 
@@ -469,6 +481,15 @@ def _is_helm(doc: _Doc, strict: bool) -> bool:
     return not strict or not {"route", "receivers"} & set(doc.value)
 
 
+def _is_alertmanager_chart(doc: _Doc) -> bool:
+    """Values of the alertmanager chart: the config is under a top-level `config:`. The chart has
+    a `route:` too, for the Gateway API, which names no receiver."""
+    config, route = doc.get("config"), doc.get("route")
+    return (isinstance(config, dict) and bool({"route", "receivers"} & set(config))
+            and doc.get("receivers") is None
+            and not (isinstance(route, dict) and {"receiver", "routes"} & set(route)))
+
+
 def _classify(doc: _Doc, fmt: str) -> str:
     """What a document is: one of FORMATS, "alertmanager-resource", or the Kubernetes kind
     of any other object. With an explicit `fmt`, Helm values are recognised more loosely,
@@ -490,7 +511,8 @@ def _classify(doc: _Doc, fmt: str) -> str:
     if fmt in ("auto", "alertmanagerconfig", "mimir") and isinstance(
             doc.get("alertmanager_config"), str):
         return "mimir"
-    if fmt in ("auto", "alertmanagerconfig", "helm") and _is_helm(doc, strict=fmt != "helm"):
+    if fmt in ("auto", "alertmanagerconfig", "helm") and (
+            _is_helm(doc, strict=fmt != "helm") or _is_alertmanager_chart(doc)):
         return "helm"
     return "alertmanager"
 
@@ -499,7 +521,7 @@ _BASES = ("alertmanager", "secret", "helm", "mimir", "grafana")
 _FORMAT_NAMES = {
     "alertmanager": "Alertmanager config",
     "secret": "Kubernetes Secret or ConfigMap with an alertmanager.yaml key",
-    "helm": "kube-prometheus-stack Helm values (an alertmanager: section)",
+    "helm": "Helm values with an Alertmanager config (alertmanager.config, or config)",
     "mimir": "Mimir/Cortex config (an alertmanager_config: string)",
     "alertmanagerconfig": "AlertmanagerConfig resource",
     "grafana": "Grafana Alerting provisioning file, export or Alertmanager config",
@@ -607,6 +629,12 @@ def _read_base(doc: _Doc, text: str, outer: Suppressions, notes: List[Note],
     if doc.cls == "secret":
         return _read_secret(doc, text, outer, comments, problems)
     if doc.cls == "helm":
+        if not isinstance(doc.get("alertmanager"), dict):
+            return _read_alertmanager_chart(doc, "", outer, notes)
+        # the prometheus chart has the alertmanager chart in it
+        if {"server", "serverFiles"} & set(doc.value) and not doc.get("alertmanager",
+                                                                      "alertmanagerSpec"):
+            return _read_alertmanager_chart(doc, "alertmanager.", outer, notes)
         return _read_helm(doc, text, outer, notes, comments, problems)
     key_node, value_node = _get(doc.node, "alertmanager_config")
     cfg, region = _embedded(doc.value["alertmanager_config"], value_node, key_node, text,
@@ -750,19 +778,42 @@ def _read_helm(doc: _Doc, text: str, outer: Suppressions, notes: List[Note],
                                 outer, comments, problems)
         return cfg, region, templates
 
+    cfg = _over_chart(config, _get(am_node, "config")[0], "alertmanager.config", _CHART_DEFAULT,
+                      f"kube-prometheus-stack {CHART_VERSION}", ("receiver", "routes"), notes)
+    return cfg, _Direct(doc.smap, "alertmanager.config", outer), templates
+
+
+def _over_chart(config, key_node, path: str, default: dict, chart: str, of_route: Tuple[str, ...],
+                notes: List[Note]) -> dict:
+    """The config in the values at `path`, merged over the chart's `default`, with a note about
+    what comes from there. Of the root route, the note names the keys in `of_route`."""
     values = config if isinstance(config, dict) else {}
     # before the merge, which copies the root route, so the paths are the ones in the file
-    _no_route_cycle(values.get("route"), "alertmanager.config.route")
-    cfg = _helm_merge(copy.deepcopy(_CHART_DEFAULT), values)
-    from_chart = [k for k in _CHART_DEFAULT if k not in values]
+    _no_route_cycle(values.get("route"), f"{path}.route")
+    cfg = _helm_merge(copy.deepcopy(default), values)
+    from_chart = [k for k in default if k not in values]
     if isinstance(values.get("route"), dict):
-        from_chart += [f"route.{k}" for k in ("receiver", "routes") if k not in values["route"]]
+        from_chart += [f"route.{k}" for k in of_route if k not in values["route"]]
     if from_chart and isinstance(config, dict):
-        key_node, _ = _get(am_node, "config")
-        notes.append((_pos(key_node)[0], f"alertmanager.config is merged over the "
-                      f"kube-prometheus-stack {CHART_VERSION} defaults, as Helm merges values: "
-                      f"{', '.join(from_chart)} come from the chart"))
-    return cfg, _Direct(doc.smap, "alertmanager.config", outer), templates
+        notes.append((_pos(key_node)[0], f"{path} is merged over the {chart} defaults, as Helm "
+                      f"merges values: {', '.join(from_chart)} come from the chart"))
+    return cfg
+
+
+def _read_alertmanager_chart(doc: _Doc, at: str, outer: Suppressions, notes: List[Note]):
+    """Values of the alertmanager chart, which are the document or a section `at` of it. The chart
+    writes `config`, without its own `enabled`, and `templates` into one ConfigMap."""
+    keys = [at[:-1]] if at else []
+    files = doc.get(*keys, "templates")
+    names = sorted(str(k) for k in files) if isinstance(files, dict) else []
+    templates = BundledTemplates(names, "/etc/alertmanager", f"{at}templates",
+                                 _texts(files, False))
+    node = _get(doc.node, keys[0])[1] if keys else doc.node
+    cfg = _over_chart(doc.get(*keys, "config"), _get(node, "config")[0], f"{at}config",
+                      _ALERTMANAGER_CHART_DEFAULT,
+                      f"alertmanager chart {ALERTMANAGER_CHART_VERSION}",
+                      ("receiver", "group_interval", "group_wait", "repeat_interval"), notes)
+    return cfg, _Direct(doc.smap, f"{at}config", outer), templates
 
 
 # prometheus-operator AlertmanagerConfig resources

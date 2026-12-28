@@ -1,6 +1,6 @@
 # Kubernetes, Grafana & Mimir
 
-Lint the file you actually deploy: a Kubernetes Secret, kube-prometheus-stack Helm values, a
+Lint the file you actually deploy: a Kubernetes Secret, the values of a Helm chart, a
 Mimir or Cortex tenant config, prometheus-operator `AlertmanagerConfig` resources, or Grafana
 Alerting's provisioning files. You don't need to extract `alertmanager.yml` first, and
 findings point at the line in the file you gave amlint.
@@ -26,6 +26,7 @@ format from the content:
 | a top-level `alertmanager_config:` string | `mimir` | that string, plus `template_files` | in a literal block: the exact line. Otherwise: the key |
 | top-level `contactPoints:`, `policies:`, `muteTimes:` or `templates:` lists (Grafana provisioning or export), or a config with `object_matchers` or `grafana_managed_receiver_configs` | `grafana` | the notification policies, contact points, mute timings and templates, with the provisioning files next to it ([details](#grafana)) | the line in the file |
 | a top-level `alertmanager:` map, and no top-level `route:` or `receivers:` | `helm` | `alertmanager.config` merged over the chart's defaults, plus `alertmanager.templateFiles` | the line in the values file |
+| a top-level `config:` map with a `route:` or `receivers:` | `helm` | `config` merged over the [alertmanager chart's](#alertmanager-chart-values) defaults, plus `templates` | the line in the values file |
 | none of the above | `alertmanager` | the file as a plain config | the line in the file |
 
 - A file can be a stream of YAML documents (`---`) or a `kind: List`, as
@@ -128,6 +129,27 @@ file does have: here, the `route:` that the default routes are merged into.
     helm get values <release> --all -o yaml | amlint check -
     helm template monitoring ./chart | amlint check -
     ```
+
+## alertmanager and prometheus Helm charts { #alertmanager-chart-values }
+
+The `prometheus-community/alertmanager` chart has the config at the top level of its values:
+
+```yaml
+config:
+  route:
+    receiver: slack
+  receivers:
+    - name: slack
+      slack_configs:
+        - api_url: https://hooks.slack.com/services/T/B/X
+```
+
+amlint merges `config` over the defaults of chart 2.6.1, as Helm does. `templates:` entries in
+`/etc/alertmanager/` are checked against the chart's own `templates:`.
+
+The `prometheus-community/prometheus` chart has the same chart under `alertmanager:`. amlint
+knows it by its `server:` or `serverFiles:`, and then uses these defaults, not those of
+kube-prometheus-stack.
 
 ## Mimir and Cortex { #mimir-and-cortex }
 

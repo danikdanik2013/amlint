@@ -55,6 +55,8 @@
   reports keys that Alertmanager doesn't have, for which it refuses to load the config, and says
   what you probably meant: `reciever` is `receiver`, and `send_resolved` goes in an entry of the
   receiver. It knows every key of Alertmanager 0.35.1, compared with the real `amtool`.
+- Values of the `alertmanager` Helm chart, with the config under a top-level `config:`, are read
+  and merged over [the chart's defaults](https://danikdanik2013.github.io/amlint/kubernetes/#alertmanager-chart-values).
 - [Policies](https://danikdanik2013.github.io/amlint/usage/#policies): your team's own rules, under
   `policies:` in `.amlint.yml`. For example, every `severity="critical"` alert reaches a receiver
   with PagerDuty, staging never does, every alert is grouped by `alertname`, or no
@@ -73,6 +75,8 @@
   or turn a remark such as `description:` into a YAML comment.
 
 ### Fixed
+- Values of the `prometheus` Helm chart were merged over the defaults of kube-prometheus-stack, so
+  amlint reported an undefined `null` receiver that this chart doesn't have.
 - A value of the wrong type, such as `receiver: [default]`, ended `amlint check` and other commands
   with a Python traceback. It is now a finding, `bad-value`, that names the place.
 - `amlint diff` missed routing changes when a matcher asks only whether a label is there, such as

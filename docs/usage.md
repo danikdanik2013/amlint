@@ -89,7 +89,7 @@ Each finding shows:
 ### Kubernetes, Helm, Mimir and Grafana
 
 Besides a plain `alertmanager.yml`, amlint reads a Kubernetes Secret or ConfigMap holding
-`alertmanager.yaml`, kube-prometheus-stack Helm values, a Mimir or Cortex tenant config,
+`alertmanager.yaml`, the values of a Helm chart, a Mimir or Cortex tenant config,
 prometheus-operator `AlertmanagerConfig` resources, which it merges the way the operator
 does, and Grafana Alerting's provisioning files and exports. It detects the format; `--input-format` overrides that. Findings point at the line in
 the file you passed. `diff`, `tree`, `route` and `test` take `--input-format` and
@@ -1588,7 +1588,7 @@ $ amlint fix --diff alertmanager.yml
   can't make such a change, it leaves that spot as it was and prints `✗ left`.
 - Only the rewritten keys change. Comments on the `match:` entries move to the new ones.
 - `--diff` exits `1` when there is something to change, so CI can require the new syntax.
-- It rewrites plain configs and kube-prometheus-stack Helm values. A config inside a Secret,
+- It rewrites plain configs and Helm values. A config inside a Secret,
   a ConfigMap or a Mimir string is checked, but not rewritten.
 - `# amlint: disable=deprecated-match` comments and `ignore:` in the
   [project config](#project-config) keep a spot as it is.

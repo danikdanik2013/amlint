@@ -268,7 +268,7 @@ Point amlint at the file you actually deploy. It detects the format and finds th
 Alertmanager config inside:
 
 - a Kubernetes **Secret** or **ConfigMap** with `alertmanager.yaml`
-- **kube-prometheus-stack** Helm values (`alertmanager.config`)
+- **Helm values** of kube-prometheus-stack and of the prometheus and alertmanager charts
 - a **Mimir** or **Cortex** tenant config (`alertmanager_config`)
 - prometheus-operator **AlertmanagerConfig** resources, merged the way the operator does it
 - **Grafana Alerting** provisioning files and exports: notification policies, contact points,

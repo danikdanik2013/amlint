@@ -202,7 +202,7 @@ def test_input_format_forces_plain(tmp_path, capsys):
 
 @pytest.mark.parametrize("fmt, wanted", [
     ("secret", "found no Kubernetes Secret or ConfigMap with an alertmanager.yaml key"),
-    ("helm", "found no kube-prometheus-stack Helm values"),
+    ("helm", "found no Helm values with an Alertmanager config"),
     ("mimir", "found no Mimir/Cortex config"),
     ("alertmanagerconfig", "found no AlertmanagerConfig resource"),
 ])
@@ -694,6 +694,79 @@ def test_helm_values_without_a_config_get_the_chart_default():
     assert loaded.locate("route.routes[0]") == (1, 1)  # the alertmanager: key
 
 
+_CHART_VALUES = """
+    replicaCount: 2
+    route:
+      main: {enabled: false}        # the chart's Gateway API route
+    config:
+      enabled: true
+      route:
+        receiver: team
+        grupo_wait: 5s
+      receivers:
+        - name: team
+      templates: ['/etc/alertmanager/*.tmpl', '/etc/alertmanager/gone.tmpl']
+    templates:
+      team.tmpl: '{{ define "x" }}{{ end }}'
+    """
+
+
+def test_alertmanager_chart_values(tmp_path, capsys):
+    """The standalone chart has the config at the top level, and other defaults."""
+    loaded = load_input(doc(_CHART_VALUES))
+    assert loaded.format == "helm" and loaded.cfg["route"]["repeat_interval"] == "3h"
+    assert "inhibit_rules" not in loaded.cfg and "routes" not in loaded.cfg["route"]
+    assert [n[1] for n in loaded.notes] == [
+        "config is merged over the alertmanager chart 2.6.1 defaults, as Helm merges values: "
+        "global, route.group_interval, route.group_wait, route.repeat_interval come from the chart"]
+    path = write(tmp_path, _CHART_VALUES, "values.yaml")
+    _, findings, _ = check(capsys, path)
+    found = {(f["code"], f["line"]) for f in findings if f["level"] != "info"}
+    assert ("unknown-key", 8) in found and ("template-file-missing", 11) in found
+    assert not {c for c, _ in found} & {"no-root-route", "undefined-receiver", "bad-value"}
+
+
+def test_alertmanager_chart_in_the_prometheus_chart():
+    """The prometheus chart has it as a subchart, so kube-prometheus-stack's defaults, with
+    their route to a `null` receiver, don't apply."""
+    text = """
+        server: {retention: 15d}
+        alertmanager:
+          config:
+            route: {receiver: a}
+            receivers: [{name: a}]
+        """
+    loaded = load_input(doc(text))
+    assert "routes" not in loaded.cfg["route"] and loaded.cfg["route"]["group_wait"] == "10s"
+    assert "alertmanager.config is merged over the alertmanager chart 2.6.1" in loaded.notes[0][1]
+    stack = load_input(doc(text.replace("server: {retention: 15d}", "grafana: {}")))
+    assert [r["receiver"] for r in stack.cfg["route"]["routes"]] == ["null"]
+
+
+@pytest.mark.parametrize("text", [
+    "config: {}\n",                                             # any chart
+    "config: {database: {url: x}}\nimage: x\n",
+    "config: {route: {receiver: a}}\nreceivers: [{name: a}]\n",  # a config with a stray key
+    "config: {route: {receiver: a}}\nroute: {receiver: a}\n",
+])
+def test_not_alertmanager_chart_values(text):
+    assert load_input(text).format == "alertmanager"
+
+
+def test_fix_in_alertmanager_chart_values(tmp_path, capsys):
+    path = write(tmp_path, """
+        config:
+          route:
+            receiver: a
+            routes:
+              - receiver: a
+                match: {team: db}
+          receivers: [{name: a}]
+        """, "values.yaml")
+    assert exit_code(["fix", path]) == 0
+    assert "team=\"db\"" in open(path).read() and "match:" not in open(path).read()
+
+
 def test_helm_null_removes_a_chart_default():
     loaded = load("""
         alertmanager:
@@ -933,7 +1006,7 @@ def test_input_format_flag_on_every_command(capsys):
                  ["route", path, "alertname=X"],
                  ["test", path, fixture("alertmanagerconfig-tests.yaml")]):
         assert exit_code(argv + ["--input-format", "helm"]) == 2, argv
-        assert "found no kube-prometheus-stack Helm values" in \
+        assert "found no Helm values with an Alertmanager config" in \
             " ".join(capsys.readouterr().err.split())
 
 

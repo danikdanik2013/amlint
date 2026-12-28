@@ -81,7 +81,7 @@ Every YAML file that holds an Alertmanager config, in any format `amlint check` 
 
 - a document with `route:` or `receivers:` at the top
 - a Kubernetes Secret or ConfigMap with an `alertmanager.yaml` key
-- kube-prometheus-stack Helm values (`alertmanager:`), or a Mimir or Cortex config
+- the values of a Helm chart (kube-prometheus-stack, prometheus, alertmanager), or a Mimir or Cortex config
   (`alertmanager_config:`)
 - prometheus-operator `AlertmanagerConfig` resources
 
