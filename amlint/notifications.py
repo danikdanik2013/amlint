@@ -32,13 +32,20 @@ tests/differential/test_notifications.py checks this against a running Alertmana
 from bisect import bisect_right
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timezone, tzinfo
 from math import ceil
-from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-from .linter import _INTEGRATION_KEYS, _parse_duration, _receivers, _scalar
+from .linter import (
+    _INTEGRATION_KEYS,
+    _interval_users,
+    _parse_duration,
+    _receivers,
+    _scalar,
+    _time_intervals,
+)
 from .routing import GROUP_BY_ALL, Inhibitor, RouteMatch, RouteOpts, Router, RoutingError
-from .timeintervals import Entry, active_at
+from .timeintervals import Entry, IntervalError, active_at, zone
 
 # How long Alertmanager remembers a notification: --data.retention, by default. An older one
 # is sent again, even if repeat_interval is longer.
@@ -152,17 +159,74 @@ def integrations(cfg: dict) -> Dict[str, List[Integration]]:
     return out
 
 
+class Schedule:
+    """When the routes of a config send nothing because of their time intervals. Raises
+    RoutingError for an interval that a route uses and Alertmanager refuses to load."""
+
+    def __init__(self, cfg: dict) -> None:
+        self._intervals = _used_intervals(cfg)
+        self._active: Dict[Tuple[str, int], bool] = {}
+        # "Local" is the time zone of the machine Alertmanager runs on
+        self.local_time = any(e.location == "Local"
+                              for entries in self._intervals.values() for e in entries)
+
+    def muting(self, opts: RouteOpts, at: float) -> Optional[Tuple[str, Tuple[str, ...]]]:
+        """Why the route sends nothing at `at`, as a reason and the time intervals, or None if
+        it does."""
+        active, mute = opts.active_time_intervals, opts.mute_time_intervals
+        if active and not any(self._is_active(n, at) for n in active):
+            return INACTIVE, active
+        muting = tuple(n for n in mute if self._is_active(n, at)) if mute else ()
+        return (MUTED, muting) if muting else None
+
+    def _is_active(self, name: str, at: float) -> bool:
+        minute = int(at // 60)
+        known = self._active.get((name, minute))
+        if known is None:
+            when = datetime.fromtimestamp(minute * 60, timezone.utc)
+            known = self._active[name, minute] = active_at(self._intervals[name], when)
+        return known
+
+    def zones(self, opts: RouteOpts) -> List[Optional[tzinfo]]:
+        """The time zones that the time intervals of the route are read in."""
+        return [zone(e.location) for name in opts.active_time_intervals + opts.mute_time_intervals
+                for e in self._intervals[name]]
+
+
+def _used_intervals(cfg: dict) -> Dict[str, List[Entry]]:
+    """The time intervals the routes use, by name."""
+    defined = _time_intervals(cfg)
+    out: Dict[str, List[Entry]] = {}
+    for path, mute, active in _interval_users(cfg):
+        for name in mute + active:
+            if name in out:
+                continue
+            if name not in defined:
+                raise RoutingError(f"{path}: time interval '{name}' is not defined in this "
+                                   f"config, or more than once")
+            where, entries = defined[name]
+            if entries is None:
+                raise RoutingError(f"{where}: time interval '{name}' is not valid; `amlint "
+                                   f"check` says why")
+            try:
+                for e in entries:
+                    zone(e.location)
+            except IntervalError as e:
+                raise RoutingError(f"{where}: {e}") from None
+            out[name] = entries
+    return out
+
+
 class Notifier:
     """A config, ready to send notifications. Raises RoutingError for a timing Alertmanager
     refuses to load."""
 
     def __init__(self, cfg: dict, router: Router, inhibitor: Inhibitor,
-                 intervals: Mapping[str, List[Entry]]) -> None:
+                 schedule: Schedule) -> None:
         self._router = router
         self._inhibitor = inhibitor
         self._integrations = integrations(cfg)
-        self._intervals = intervals
-        self._active: Dict[Tuple[str, int], bool] = {}
+        self._muting = schedule.muting
         for _, route in router._paths():
             for key in ("group_interval", "repeat_interval"):
                 if not _parse_duration(getattr(route.opts, key)):
@@ -288,23 +352,6 @@ class Notifier:
                 if change > last_flush:
                     return
                 at += interval * max(1, ceil((change - at) / interval))
-
-    def _muting(self, opts: RouteOpts, at: float) -> Optional[Tuple[str, Tuple[str, ...]]]:
-        """Why the route sends nothing at `at`, as a reason and the time intervals, or None if
-        it does."""
-        active, mute = opts.active_time_intervals, opts.mute_time_intervals
-        if active and not any(self._is_active(n, at) for n in active):
-            return INACTIVE, active
-        muting = tuple(n for n in mute if self._is_active(n, at)) if mute else ()
-        return (MUTED, muting) if muting else None
-
-    def _is_active(self, name: str, at: float) -> bool:
-        minute = int(at // 60)
-        known = self._active.get((name, minute))
-        if known is None:
-            when = datetime.fromtimestamp(minute * 60, timezone.utc)
-            known = self._active[name, minute] = active_at(self._intervals[name], when)
-        return known
 
 
 def _reason(last: Optional[_Sent], firing: Set[Key], resolved: Set[Key], repeat: float,

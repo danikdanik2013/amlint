@@ -42,6 +42,7 @@ fix a finding, run `amlint explain <check>`, for example `amlint explain unreach
 | Find problems in a config | `amlint check alertmanager.yml` | [Usage](usage.md) |
 | See where an alert would go | `amlint route alertmanager.yml team=db severity=critical` | [Usage](usage.md#route) |
 | Check whether an alert gets muted | `amlint route … --firing alertname=NodeDown` | [Usage](usage.md#route) |
+| See who gets an alert at 3 am on a Sunday | `amlint route … --at 'sunday 03:00'` | [Usage](usage.md#at) |
 | Write unit tests for routing | `amlint test alertmanager.yml tests.yml` | [Usage](usage.md) |
 | See what a change does to routing | `amlint diff old.yml new.yml` | [Usage](usage.md) |
 | Catch routes for alerts that don't exist | `amlint check … --rules 'rules/*.yml'` | [Prometheus rules](checks/rules.md) |

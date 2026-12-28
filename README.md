@@ -110,6 +110,7 @@ assistants can read [llms.txt](https://danikdanik2013.github.io/amlint/llms.txt)
 | Fail CI on warnings too, not only errors | `amlint check alertmanager.yml --strict` |
 | See where an alert would go | `amlint route alertmanager.yml team=db severity=critical` |
 | Check whether an alert gets muted | `amlint route alertmanager.yml alertname=DiskFull --firing alertname=NodeDown` |
+| See who gets an alert at 3 am on a Sunday | `amlint route alertmanager.yml severity=critical --at 'sunday 03:00'` |
 | Write unit tests for routing | `amlint test alertmanager.yml tests.yml` |
 | See what a change does to routing | `amlint diff old.yml new.yml` |
 | See which alerts that really fired would go elsewhere, and how many notifications you'd get | `amlint replay old.yml new.yml --prometheus http://prometheus:9090` |

@@ -292,6 +292,60 @@ def zone(location: Optional[str]) -> Optional[datetime.tzinfo]:
                             f"zone database, run `pip install tzdata`)", "location") from None
 
 
+_WHEN = re.compile(r"(?P<day>\d{4}-\d\d-\d\d|[A-Za-z]+)[ T]+"
+                   r"(?P<time>\d?\d:\d\d)(?::\d\d(?:\.\d+)?)? *"
+                   r"(?P<zone>[+-][01]\d:?[0-5]\d|[A-Za-z][\w+/-]*)?", re.ASCII)
+
+
+def parse_when(text: str, now: Optional[datetime.datetime] = None) -> datetime.datetime:
+    """A moment such as `2026-12-27 03:00`, in UTC as time intervals are, unless an offset or a
+    time zone follows. With `now` (aware), also `now` and the next `sunday 03:00`. ValueError if
+    it is anything else."""
+    text = text.strip()
+    if now and text.lower() == "now":
+        return now.astimezone(datetime.timezone.utc)
+    m = _WHEN.fullmatch(text)
+    weekday = None
+    if m and m["day"][0].isalpha():
+        weekday = next((n for name, n in WEEKDAYS.items() if m["day"].lower() in (name, name[:3])),
+                       None)
+    if not m or m["day"][0].isalpha() and (weekday is None or not now):
+        raise ValueError("expected a date and a time, such as '2026-12-27 03:00' or "
+                         "'2026-12-27 03:00 Europe/Kyiv'" + (
+                             ", a day of the week, such as 'sunday 03:00', or now" if now else ""))
+    place = _place(m["zone"] or "UTC")
+
+    def on(day: str) -> datetime.datetime:
+        when = datetime.datetime.fromisoformat(f"{day} {m['time']:0>5}")
+        if not 1970 <= when.year < 9999:
+            raise ValueError("the year must be from 1970 to 9998")
+        # through UTC, for the times a clock skips when it goes forward
+        return when.replace(tzinfo=place).astimezone(datetime.timezone.utc).astimezone(place)
+    if weekday is None:
+        return on(m["day"])
+    today = now.astimezone(place).date()
+    ahead = (weekday - (today.weekday() + 1)) % 7
+    when = on(str(today + datetime.timedelta(days=ahead)))
+    return when if when > now else on(str(today + datetime.timedelta(days=ahead + 7)))
+
+
+def _place(name: str) -> Optional[datetime.tzinfo]:
+    """The time zone of a moment: Z, an offset such as +02:00, or a name."""
+    if name[0] in "+-":
+        offset = datetime.timedelta(hours=int(name[1:3]), minutes=int(name[-2:]))
+        return datetime.timezone(-offset if name[0] == "-" else offset)
+    if name in ("Z", "z"):
+        return datetime.timezone.utc
+    problem = location_problem(name)
+    if problem:
+        raise ValueError(problem)
+    return zone(name)
+
+
+def describe(when: datetime.datetime) -> str:
+    return f"{when:%A %Y-%m-%d %H:%M} {when.tzinfo}"
+
+
 def active_at(entries: List[Entry], when: datetime.datetime) -> bool:
     """Whether the interval is active at `when`, which must be aware: ContainsTime in
     timeinterval.go, for any entry."""
