@@ -7790,3 +7790,205 @@ def test_diff_takes_the_version_of_the_running_alertmanager(running, tmp_path, c
     assert "unknown-key" not in out
     running.version = {"version": "(devel)"}
     assert said not in _main(capsys, "diff", running.url, "new.yml")[2]
+
+
+# --- reports for CI servers: check --format gitlab, test --format junit ---
+
+GITLAB_CONFIG = """\
+route:
+  receiver: default
+  routes:
+    - matchers: [team="a"]
+      receiver: ghost
+    - matchers: [team="b"]
+      receiver: ghost
+receivers:
+  - name: default
+    webhook_configs: [{url: 'http://x'}]
+"""
+
+
+@pytest.fixture
+def no_ci(monkeypatch):
+    monkeypatch.delenv("CI_PROJECT_DIR", raising=False)
+    monkeypatch.delenv("GITHUB_WORKSPACE", raising=False)
+
+
+def _gitlab(capsys, *argv):
+    code, out, _ = _main(capsys, "check", "--format", "gitlab", *argv)
+    return code, json.loads(out)
+
+
+def test_gitlab_report(tmp_path, monkeypatch, capsys, no_ci):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "am.yml").write_text(GITLAB_CONFIG)
+    code, report = _gitlab(capsys, "./am.yml")
+    assert code == 1
+    assert [(d["severity"], d["check_name"], d["location"]) for d in report] == [
+        ("critical", "undefined-receiver", {"path": "am.yml", "lines": {"begin": 4}}),
+        ("critical", "undefined-receiver", {"path": "am.yml", "lines": {"begin": 6}}),
+        ("info", "global-resolve-timeout-missing", {"path": "am.yml", "lines": {"begin": 1}}),
+    ]
+    # a merge request shows the engine and the description only
+    assert {d["engine_name"] for d in report} == {"amlint"}
+    assert report[0]["description"].startswith(
+        "undefined-receiver: Route references receiver 'ghost'")
+    assert report[0]["description"].endswith("(route.routes[0])")
+    # GitLab keeps one finding per fingerprint, so equal findings need their own
+    assert len({d["fingerprint"] for d in report}) == 3
+    assert _gitlab(capsys, "am.yml", "--exit-zero") == (0, report)
+
+
+def test_gitlab_fingerprints_survive_moved_lines(tmp_path, monkeypatch, capsys, no_ci):
+    """GitLab compares them with the ones of the default branch to find what is new."""
+    monkeypatch.chdir(tmp_path)
+
+    def fingerprints(text):
+        (tmp_path / "am.yml").write_text(text)
+        return {d["fingerprint"] for d in _gitlab(capsys, "am.yml")[1]}
+    before = fingerprints(GITLAB_CONFIG)
+    route = "    - matchers: [team=\"%s\"]\n      receiver: %s\n"
+
+    def add(text):
+        return GITLAB_CONFIG.replace("  routes:\n", "  routes:\n" + text)
+    above = add("    # new\n" + route % ("c", "default"))
+    assert fingerprints(above) == before
+    assert len(fingerprints(above.replace(route % ("b", "ghost"), "")) & before) == 2
+    more = fingerprints(add(route % ("c", "ghost")))
+    assert before < more and len(more) == 4
+
+
+def test_gitlab_fingerprint_leaves_out_lines_in_messages():
+    from amlint.linter import Finding
+    from amlint.reports import gitlab
+
+    def fingerprint(msg, where="receivers[a]"):
+        f = Finding("error", "bad-template", msg, where)
+        return json.loads(gitlab([("am.yml", f)]))[0]["fingerprint"]
+    assert fingerprint("Template file a.tmpl, line 3: x") == fingerprint(
+        "Template file a.tmpl, line 14: x")
+    assert fingerprint("needs 3 values") != fingerprint("needs 4 values")
+    assert fingerprint("x", "receivers[a]") != fingerprint("x", "receivers[b]")
+
+
+def test_gitlab_paths_are_relative_to_the_repository(tmp_path, monkeypatch, capsys, no_ci):
+    monkeypatch.setenv("CI_PROJECT_DIR", str(tmp_path))
+    (tmp_path / "deploy").mkdir()
+    cfg = tmp_path / "deploy" / "am.yml"
+    cfg.write_text(GITLAB_CONFIG)
+    monkeypatch.chdir(tmp_path / "deploy")
+    for path in (str(cfg), "am.yml", "./am.yml", "../deploy/am.yml"):
+        assert {d["location"]["path"] for d in _gitlab(capsys, path)[1]} == {"deploy/am.yml"}
+
+
+def test_gitlab_report_without_findings_or_file(tmp_path, monkeypatch, capsys, no_ci):
+    import io
+    (tmp_path / "am.yml").write_text("global: {resolve_timeout: 5m}\n" + GITLAB_CONFIG.replace(
+        "receiver: ghost", "receiver: default"))
+    assert _gitlab(capsys, str(tmp_path / "am.yml"), "--only", "undefined-receiver") == (0, [])
+    monkeypatch.setattr("sys.stdin", io.StringIO(GITLAB_CONFIG))
+    assert {d["location"]["path"] for d in _gitlab(capsys, "-")[1]} == {"<stdin>"}
+
+
+JUNIT_CONFIG = """\
+route:
+  receiver: default
+  routes:
+    - matchers: [team="db"]
+      receiver: db
+    - matchers: [team="web"]
+      receiver: web
+inhibit_rules:
+  - source_matchers: [alertname="Down"]
+    target_matchers: [team="db"]
+receivers: [{name: default}, {name: db}, {name: web}]
+"""
+
+
+def _junit(tmp_path, monkeypatch, capsys, tests, *argv):
+    import xml.etree.ElementTree as ET
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "am.yml").write_text(JUNIT_CONFIG)
+    (tmp_path / "tests.yml").write_text(tests, encoding="utf-8")
+    code, out, _ = _main(capsys, "test", "am.yml", "tests.yml", "--format", "junit", *argv)
+    assert out.startswith('<?xml version="1.0" encoding="UTF-8"?>\n<testsuites ')
+    assert out.isascii()  # whatever the encoding of the terminal
+    return code, ET.fromstring(out)
+
+
+def test_junit_report(tmp_path, monkeypatch, capsys, no_ci):
+    code, root = _junit(tmp_path, monkeypatch, capsys, """\
+tests:
+  - name: база <даних>
+    labels: {team: db}
+    expect: db
+
+  - name: web
+    labels: {team: web}
+    expect: [web, "a&b"]
+  - labels: {team: db}
+    firing: [{alertname: Down}]
+    expect: db
+  - name: typo
+    labels: {team: db}
+    expects: db
+  - nonsense
+""")
+    assert code == 1
+    assert root.attrib == {"name": "amlint", "tests": "5", "failures": "2", "errors": "2"}
+    suite, = root
+    assert suite.attrib == {**root.attrib, "name": "tests.yml"}
+    cases = [(c.get("name"), c.get("line"), [(e.tag, e.get("message")) for e in c]) for c in suite]
+    assert cases == [
+        ("база <даних>", "2", []),
+        ("web", "6", [("failure", "expected web, a&b, got web")]),
+        ("test #3", "9", [("failure", "inhibited, but expected not to be")]),
+        ("typo", "12", [("error", "tests.yml:14: unknown key expects:, did you mean expect:?")]),
+        ("test #5", None, [("error", "test case must be a mapping with labels: and expect:")]),
+    ]
+    assert {(c.get("classname"), c.get("file")) for c in suite} == {("am.yml", "tests.yml")}
+    # GitLab shows only the text of the element
+    assert suite[1][0].text == (
+        "labels:    team=web\nexpected:  web, a&b\nactual:    web\n"
+        "  - a&b  expected, not delivered\nroutes:    route.routes[1]")
+    assert "by inhibit_rules[0]  ·  am.yml:9:5  ·  while firing: alertname=Down" in suite[2][0].text
+    assert suite[3][0].text == suite[3][0].get("message")
+
+
+def test_junit_names_are_unique(tmp_path, monkeypatch, capsys, no_ci):
+    """GitLab shows one test of a name, so a failed one could hide behind one that passes."""
+    case = "- {name: %s, labels: {team: db}, expect: db}\n"
+    code, root = _junit(tmp_path, monkeypatch, capsys,
+                        "".join(case % n for n in ("a", "a", "a (2)", "a", "b")))
+    assert code == 0
+    assert [c.get("name") for c in root[0]] == ["a", "a (3)", "a (2)", "a (4)", "b"]
+
+
+def test_junit_coverage(tmp_path, monkeypatch, capsys, no_ci):
+    tests = "- {name: db, labels: {team: db}, expect: db}\n"
+    code, root = _junit(tmp_path, monkeypatch, capsys, tests, "--coverage")
+    assert (code, root.get("tests"), root.get("failures")) == (0, "2", "0")
+    case, = root[1]
+    assert (root[1].get("name"), case.get("name"), case[0].tag) == (
+        "am.yml", "route coverage", "system-out")
+    assert case[0].text.startswith("Route coverage  ")
+    assert 'route.routes[1]   am.yml:6:7   {team="web"}  →  web' in case[0].text
+
+    code, root = _junit(tmp_path, monkeypatch, capsys, tests, "--fail-under", "90")
+    assert (code, root.get("failures")) == (1, "1")
+    failure = root[1][0][0]
+    assert failure.tag == "failure"
+    assert re.fullmatch(r"Route coverage \d+\.\d% is below --fail-under 90%",
+                        failure.get("message"))
+    assert "route.routes[1]" in failure.text
+
+    code, root = _junit(tmp_path, monkeypatch, capsys, tests, "--fail-under", "10")
+    assert (code, root.get("failures")) == (0, "0")
+
+
+def test_junit_has_no_characters_that_xml_refuses(tmp_path, monkeypatch, capsys, no_ci):
+    code, root = _junit(tmp_path, monkeypatch, capsys,
+                        '- {name: "a\\0b\\x1b[31m\\ufffe", labels: {team: "\\x07"}, expect: db}\n')
+    assert code == 1
+    assert root[0][0].get("name") == "a\ufffdb\ufffd[31m\ufffd"
+    assert "team=" in root[0][0][0].text

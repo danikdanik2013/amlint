@@ -4,9 +4,11 @@
 import argparse
 import difflib
 import glob
+import io
 import json
 import os
 import sys
+import textwrap
 from collections import Counter
 
 try:
@@ -55,6 +57,7 @@ from .linter import (
     lint,
 )
 from .markdown import diff_report, is_url, position, some
+from .reports import Case, gitlab, junit, repo_path
 from .routing import GROUP_BY_ALL, Inhibitor, Router, RoutingError, diff_routing, route_coverage
 from .rules import CONFIG_SOURCE, RulesError, load_rules, project_rule_patterns, rule_files
 
@@ -411,30 +414,26 @@ def _github_escape(value: str, prop: bool = False) -> str:
     return value
 
 
-def _github_path(path: str) -> str:
-    """Annotations need the path relative to the repository root ($GITHUB_WORKSPACE)."""
-    workspace = os.environ.get("GITHUB_WORKSPACE")
-    if workspace:
-        try:
-            rel = os.path.relpath(os.path.abspath(path), workspace)
-        except ValueError:  # another drive on Windows
-            return path
-        if rel != ".." and not rel.startswith(".." + os.sep):
-            return rel.replace(os.sep, "/")
-    return path
-
-
 def _print_github(all_findings) -> None:
     """GitHub Actions workflow commands: each finding becomes a PR annotation."""
+    workspace = os.environ.get("GITHUB_WORKSPACE")
     for path, findings in all_findings:
         for f in findings:
             props = []
             if path != "-" and not is_url(path):
-                props += [f"file={_github_escape(_github_path(path), prop=True)}",
+                props += [f"file={_github_escape(repo_path(path, workspace), prop=True)}",
                           f"line={f.line}", f"col={f.col}"]
             props.append(f"title={_github_escape(f'amlint {f.code}', prop=True)}")
             msg = f"{f.msg} ({f.where})" if f.where else f.msg
             print(f"::{_GITHUB_LEVEL[f.level]} {','.join(props)}::{_github_escape(msg)}")
+
+
+def _report_path(path) -> str:
+    """The path as a CI server links to it: relative to the root of the repository, without ./"""
+    if path == "-" or is_url(path):
+        return _display(path)
+    root = os.environ.get("CI_PROJECT_DIR") or os.environ.get("GITHUB_WORKSPACE")
+    return repo_path(os.path.normpath(path), root).replace(os.sep, "/")
 
 
 def _load_rules(patterns, proj):
@@ -498,6 +497,8 @@ def _cmd_check(args):
         print(json.dumps(_to_sarif(all_findings, _VERSION), ensure_ascii=False, indent=2))
     elif args.format == "github":
         _print_github(all_findings)
+    elif args.format == "gitlab":
+        print(gitlab((_report_path(path), f) for path, findings in all_findings for f in findings))
     else:
         for path, findings in all_findings:
             _print_findings(findings, path, label=path if multi else None)
@@ -1183,6 +1184,11 @@ def _print_test_result(r: dict, config: str) -> None:
         console.print(f"  [bold green]✓[/bold green]  {escape(r['name'])}")
         return
     console.print(f"  [bold red]✗[/bold red]  {escape(r['name'])}")
+    _print_test_failure(r, config, console)
+    console.print()
+
+
+def _print_test_failure(r: dict, config: str, console) -> None:
     if "error" in r:
         console.print(f"     [red]{escape(r['error'])}[/red]", soft_wrap=True)
     else:
@@ -1223,7 +1229,6 @@ def _print_test_result(r: dict, config: str) -> None:
                 soft_wrap=True,
             )
         console.print(f"     [dim]routes:[/dim]    {escape(', '.join(r['routes']))}")
-    console.print()
 
 
 def _coverage_percent(cov) -> float:
@@ -1251,7 +1256,7 @@ def _route_summary(node: dict, path: str) -> str:
     return f"{piece}  →  {node['receiver']}" if node.get("receiver") else piece
 
 
-def _print_coverage(cov, cfg: dict, smap, config: str, fail_under) -> None:
+def _print_coverage(cov, cfg: dict, smap, config: str, fail_under, console=console) -> None:
     percent = _coverage_percent(cov)
     console.print(f"  [bold]Route coverage[/bold]  {len(cov.covered)} of {len(cov.routes)} "
                   f"routes  ·  {percent:.1f}%")
@@ -1267,9 +1272,34 @@ def _print_coverage(cov, cfg: dict, smap, config: str, fail_under) -> None:
             row.append(_route_summary(nodes[path], path), style="dim")
             console.print(row, soft_wrap=True)  # keep file:line:col in one piece
     if fail_under is not None and percent < fail_under:
-        console.print(f"  [red]✖ Route coverage {percent:.1f}% is below --fail-under "
-                      f"{fail_under:g}%[/red]")
+        console.print(f"  [red]✖ {_below(percent, fail_under)}[/red]")
     console.print()
+
+
+def _below(percent: float, fail_under: float) -> str:
+    return f"Route coverage {percent:.1f}% is below --fail-under {fail_under:g}%"
+
+
+def _plain(print_to) -> str:
+    """What print_to(console) prints, as plain text."""
+    out = io.StringIO()
+    print_to(Console(file=out, color_system=None, highlight=False, width=10_000))
+    return textwrap.dedent(out.getvalue()).strip("\n")
+
+
+def _junit_case(r: dict, config: str, file: str, line) -> Case:
+    if r["passed"]:
+        return Case(r["name"], file, line)
+    text = _plain(lambda out: _print_test_failure(r, config, out))
+    if "error" in r:
+        return Case(r["name"], file, line, "error", r["error"], text)
+    said = []
+    if r["missing"] or r["unexpected"] or r["order_only"]:
+        said.append(f"expected {r['expected']}, got {r['actual']}")
+    if r["expected_inhibited"] not in (None, r["inhibited"]):
+        said.append("inhibited, but expected not to be" if r["inhibited"]
+                    else "not inhibited, but expected to be")
+    return Case(r["name"], file, line, "failure", "; ".join(said), text)
 
 
 def _cmd_test(args) -> int:
@@ -1293,7 +1323,7 @@ def _cmd_test(args) -> int:
                 f"[red]No tests file:[/red] give one after {escape(args.config)}, or map the "
                 f"config to its tests under tests: in .amlint.yml", soft_wrap=True)
             return 2
-    cases = []
+    cases, places = [], []
     for path in files:
         part = _load_test_cases(path)
         if part is None:
@@ -1303,6 +1333,8 @@ def _cmd_test(args) -> int:
             )
             return 2
         cases += part
+        places += [(_report_path(path), case.node.start_mark.line + 1
+                    if isinstance(case, _Mapping) else None) for case, _ in part]
 
     inhibitor = schedule = None
     if any(isinstance(case, dict) and "firing" in case for case, _ in cases):
@@ -1328,6 +1360,15 @@ def _cmd_test(args) -> int:
             "tests": results, "coverage": _coverage_json(cov, smap, args.fail_under),
         }
         print(json.dumps(doc, ensure_ascii=False, indent=2))
+    elif args.format == "junit":
+        config = _report_path(args.config)
+        report = [_junit_case(r, config, *at) for r, at in zip(results, places)]
+        if cov is not None:
+            text = _plain(lambda out: _print_coverage(cov, cfg, smap, config, args.fail_under, out))
+            report.append(Case("route coverage", config, None, *(
+                ("failure", _below(_coverage_percent(cov), args.fail_under)) if below else ("", "")
+            ), text))
+        print(junit(config, report))
     else:
         console.print()
         for r in results:
@@ -2116,8 +2157,10 @@ def main(argv=None):
     pc.add_argument("files", nargs="+", metavar="file",
                     help="path(s) to alertmanager.yml, - for stdin, or the address of a running "
                          "Alertmanager, such as http://alertmanager:9093")
-    pc.add_argument("--format", choices=["text", "json", "sarif", "github"], default="text",
-                    help="github prints GitHub Actions annotations (::error file=...::)")
+    pc.add_argument("--format", choices=["text", "json", "sarif", "github", "gitlab"],
+                    default="text",
+                    help="github prints GitHub Actions annotations (::error file=...::), gitlab a "
+                         "Code Quality report")
     pc.add_argument("--strict", action="store_true", help="exit non-zero on WARN as well")
     pc.add_argument("--ignore", action="append", metavar="CODE",
                     help="skip findings with these codes (comma-separated or repeat the flag); "
@@ -2221,7 +2264,9 @@ def main(argv=None):
                                      "Alertmanager")
     ptst.add_argument("tests", nargs="?", help="path to a YAML file with a list of test cases "
                       "(default: the files tests: in .amlint.yml maps the config to)")
-    ptst.add_argument("--format", choices=["text", "json"], default="text")
+    ptst.add_argument("--format", choices=["text", "json", "junit"], default="text",
+                      help="junit prints the XML report that GitLab, Jenkins and other CI servers "
+                           "show")
     ptst.add_argument("--coverage", action="store_true",
                       help="list the routes no test case reaches, and the share that is reached")
     ptst.add_argument("--fail-under", type=_percentage, metavar="N", dest="fail_under",

@@ -26,6 +26,7 @@ newer syntax or add dependencies casually.
 | `amlint/routing.py` | the Alertmanager routing and inhibition simulation behind `route`, `test` and `diff` |
 | `amlint/history.py`, `amlint/replay.py` | `amlint replay`: the alerts that fired, from Prometheus' HTTP API or an exported file, and who gets each under two configs |
 | `amlint/markdown.py`, `amlint/replay_markdown.py` | `--format markdown` of `diff` and `replay`, the reports for a PR comment |
+| `amlint/reports.py` | the reports for CI servers: `check --format gitlab` and `test --format junit` |
 | `amlint/live.py` | the API of a running Alertmanager: the config it has loaded, when a command gets its address in place of a file, and the alerts that fire |
 | `amlint/why.py` | `amlint why`: what keeps the alerts of a running Alertmanager from their receivers |
 | `amlint/httpconfig.py` | requests to Prometheus and Alertmanager and their login: `--header`, and the `--http-config` file, read the way amtool and promtool read it |

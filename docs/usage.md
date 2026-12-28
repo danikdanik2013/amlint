@@ -71,7 +71,7 @@ Each finding shows:
 | `--exit-zero` | Always exit `0` when the config could be read, whatever amlint finds. For report-only CI runs |
 | `--ignore CODE` | Skip these checks. Comma-separate the codes or repeat the flag |
 | `--only CODE` | Report only these checks. Comma-separate the codes or repeat the flag |
-| `--format FORMAT` | `text` (default), `json`, `sarif` ([Code Scanning](#sarif-github-code-scanning)) or `github` ([PR annotations](#github-annotations)) |
+| `--format FORMAT` | `text` (default), `json`, `sarif` ([Code Scanning](#sarif-github-code-scanning)), `github` ([PR annotations](#github-annotations)) or `gitlab` ([Code Quality](#gitlab)) |
 | `--rules GLOB` | Also check against your Prometheus alerting rules. Quote the glob; repeat the flag for more ([details](#checking-against-prometheus-rules)) |
 | `--input-format FORMAT` | What the file is: `auto` (default, detected), `alertmanager`, `secret`, `helm`, `mimir` or `alertmanagerconfig` ([details](#kubernetes-helm-and-mimir)) |
 | `--matcher-strategy STRATEGY` | `alertmanagerConfigMatcherStrategy` for `AlertmanagerConfig` resources: `OnNamespace`, `OnNamespaceExceptForAlertmanagerNamespace` or `None`. Default: the one on the Alertmanager resource in the input, else `OnNamespace` |
@@ -717,7 +717,7 @@ amlint test alertmanager.yml                    # runs routing-tests.yml
 |------|--------------|
 | `--coverage` | List the routes no case reaches, with `file:line:col`, and the coverage percentage ([details](#coverage)) |
 | `--fail-under N` | Exit `1` if route coverage is below N% (0 to 100). Turns on `--coverage` |
-| `--format json` | JSON output. `text` is the default |
+| `--format FORMAT` | `text` (default), `json`, or `junit` ([test report for CI](#junit)) |
 | `--input-format`, `--matcher-strategy` | As for [`check`](#check) |
 
 `--format json` gives one object per case, with `passed`, `expected`, `actual`, `missing`,
@@ -1589,6 +1589,76 @@ points at. The job needs the `security-events: write` permission:
 
 `--exit-zero` keeps the upload step running when amlint finds errors. Fail the build in a
 separate `amlint check` step.
+
+### Show findings in a GitLab merge request { #gitlab }
+
+`--format gitlab` prints a [Code Quality](https://docs.gitlab.com/ci/testing/code_quality/) report.
+GitLab shows in the merge request which findings are new and which are fixed:
+
+```yaml
+# .gitlab-ci.yml
+amlint:
+  image: python:3.12-slim
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  script:
+    - pip install amlint
+    - amlint check alertmanager.yml --format gitlab --exit-zero > gl-code-quality-report.json
+    - amlint check alertmanager.yml --strict
+  artifacts:
+    reports:
+      codequality: gl-code-quality-report.json
+```
+
+The first `amlint check` writes the report. The second prints the findings in the job log and fails
+the job.
+
+**Good to know**
+
+- The job has to run on the default branch too. GitLab compares the two reports, and without one from
+  the default branch the merge request shows no findings.
+- A finding stays the same one when lines move or a route is added above it.
+- ERROR becomes `critical`, WARN `major` and INFO `info`.
+- Findings on the lines of the diff need GitLab Ultimate. The list in the merge request doesn't.
+
+### Show routing tests as a test report { #junit }
+
+`amlint test --format junit` prints JUnit XML, which GitLab, Jenkins, CircleCI, Azure DevOps and others
+read. For GitLab, add this job next to the one above:
+
+```yaml
+routing-tests:
+  image: python:3.12-slim
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  script:
+    - pip install amlint
+    - amlint test alertmanager.yml routing-tests.yml --format junit > routing-tests.xml
+  artifacts:
+    when: always
+    reports:
+      junit: routing-tests.xml
+```
+
+A case that fails says what it expected and which routes matched:
+
+```xml
+<testcase classname="alertmanager.yml" name="db alerts page the db team" file="routing-tests.yml" line="1">
+  <failure message="expected db-pager, got db-slack">labels:    team=db, severity=critical
+expected:  db-pager
+actual:    db-slack
+  - db-pager  expected, not delivered
+  + db-slack  delivered, not expected
+routes:    route.routes[0]</failure>
+</testcase>
+```
+
+- A case that amlint can't run, such as one with a misspelled key, is an `<error>`.
+- Cases with the same name get a number, as in `db alerts (2)`. GitLab would show only one of them.
+- With [`--coverage` or `--fail-under`](#coverage) there is one more test, `route coverage`. It lists
+  the routes no case reaches, and fails when the coverage is below `--fail-under`.
 
 ### Catch regressions on a PR { #in-ci-pr-check }
 
