@@ -107,6 +107,19 @@ def _project_settings(args):
     return proj, ignore, only, severity
 
 
+def _policies(proj: dict) -> list:
+    """The team's own rules in the project config. Exits 2 if one can't be used."""
+    if not proj.get("policies"):
+        return []
+    from .policies import parse_policies
+    try:
+        return parse_policies(proj)
+    except ConfigError as e:
+        err_console.print(f"[red]Cannot use the project config:[/red] {escape(str(e))}",
+                          soft_wrap=True)
+        sys.exit(2)
+
+
 def _basedir(path):
     return None if path == "-" or is_url(path) else os.path.dirname(os.path.abspath(path))
 
@@ -185,15 +198,21 @@ def _load_input(path, content, input_format=None, matcher_strategy=None):
     return loaded
 
 
-def _load_config(path, input_format=None, matcher_strategy=None, login=None):
+def _load_config(path, input_format=None, matcher_strategy=None, login=None, linted=False):
     """The config at `path`: a file, "-" for stdin, or the address of a running Alertmanager,
-    which gets the `login`. Exits 2 if it can't be read."""
+    which gets the `login`. Exits 2 if it can't be read. Warns about values Alertmanager can't
+    read, unless the config is `linted` next."""
     if not is_url(path):
-        return _load_input(path, _read(path), input_format, matcher_strategy)
+        loaded = _load_input(path, _read(path), input_format, matcher_strategy)
+        for f in () if linted else apply_locations(loaded.unreadable, loaded):
+            err_console.print(f"[yellow]warning:[/yellow] {escape(_display(path))}:{f.line}: "
+                              f"{escape(f.msg)}", soft_wrap=True)
+        return loaded
     from . import live
     content = _ask("the running config", live.fetch, path, login)
     loaded = _load_input(path, content, "alertmanager")
     live.restore_empty_regexes(loaded.cfg)
+    loaded.unreadable = []  # it has loaded this config: a newer one may have keys of its own
     return loaded
 
 
@@ -226,11 +245,12 @@ def _input_options(args, *paths) -> dict:
 def _lint_file(path, input_format=None, matcher_strategy=None, login=None, **kwargs):
     """Load and lint one file. Findings get their line/col, and the ones disabled by
     `# amlint:` comments in the file are dropped. Returns (loaded, findings)."""
-    loaded = _load_config(path, input_format, matcher_strategy, login)
+    loaded = _load_config(path, input_format, matcher_strategy, login, linted=True)
     # template files that ship inside the input replace the files next to it on disk
     basedir = _basedir(path) if loaded.templates is None else None
     findings = apply_locations(
-        lint(loaded.cfg, basedir=basedir, template_files=loaded.templates, **kwargs), loaded,
+        lint(loaded.cfg, basedir=basedir, template_files=loaded.templates,
+             unreadable=loaded.unreadable, **kwargs), loaded,
     )
     where = escape(_display(path))
     for line, codes in loaded.comments:
@@ -406,10 +426,10 @@ def _load_rules(patterns, proj):
     return alerts
 
 
-def _warn_if_rule_file(path, cfg) -> None:
+def _warn_if_rule_file(path, loaded) -> None:
     """An unquoted --rules glob expands in the shell, and all but the first file end up
     as configs to check."""
-    if isinstance(cfg.get("groups"), list) and "route" not in cfg:
+    if "route" not in loaded.cfg and any(f.where == "groups" for f in loaded.unreadable):
         err_console.print(
             f"[yellow]warning:[/yellow] {escape(_display(path))} looks like a Prometheus rule "
             f"file, not an Alertmanager config. Quote the --rules glob so the shell doesn't "
@@ -424,12 +444,12 @@ def _cmd_check(args):
 
     multi = len(args.files) > 1
     all_findings = []
-    options = _input_options(args, *args.files)
+    options, policies = _input_options(args, *args.files), _policies(proj)
     for path in args.files:
         loaded, findings = _lint_file(path, ignore=ignore, severity=severity, only=only or None,
-                                      rules=rules, **options)
+                                      rules=rules, policies=policies, **options)
         if args.rules:
-            _warn_if_rule_file(path, loaded.cfg)
+            _warn_if_rule_file(path, loaded)
         all_findings.append((path, findings))
 
     if args.format == "json":
@@ -468,10 +488,10 @@ def _format_matchers(node: dict) -> list:
 
 
 def _cmd_tree(args) -> int:
-    _, ignore, _, severity = _project_settings(args)
+    proj, ignore, _, severity = _project_settings(args)
 
     loaded, findings = _lint_file(args.file, ignore=ignore, severity=severity,
-                                  **_input_options(args, args.file))
+                                  policies=_policies(proj), **_input_options(args, args.file))
     route = loaded.cfg.get("route")
     if not isinstance(route, dict):
         err_console.print("[red]No root 'route' defined.[/red]")
@@ -1484,11 +1504,11 @@ def _cmd_diff(args):
         if is_url(args.old) != is_url(args.new):
             _skip_group_by_resets(*(args.new, new) if is_url(args.old) else (args.old, old))
     else:
-        _, ignore, only, severity = _project_settings(args)
-        old, old_findings = _lint_file(args.old, ignore=ignore, severity=severity,
-                                       only=only or None, **options)
-        new, new_findings = _lint_file(args.new, ignore=ignore, severity=severity,
-                                       only=only or None, **options)
+        proj, ignore, only, severity = _project_settings(args)
+        options.update(ignore=ignore, severity=severity, only=only or None,
+                       policies=_policies(proj))
+        old, old_findings = _lint_file(args.old, **options)
+        new, new_findings = _lint_file(args.new, **options)
     old_cfg, new_cfg = old.cfg, new.cfg
     if not old_cfg:
         # An empty old file (e.g. the config is new): nothing to fix, and nothing was routed.

@@ -47,6 +47,21 @@
   each alert, the timings and the inhibit rules. It shows a reload that failed, or a file that
   somebody edited on the server. The address also works in place of a config in `check`, `route`,
   `tree`, `test` and `replay`, with `--header` and `--http-config` for a login or a tenant.
+- The check [`bad-value`](https://danikdanik2013.github.io/amlint/checks/routing/#bad-value) reports
+  values that Alertmanager can't read, and says what to write instead: `group_by: alertname`, which
+  isn't a list, or `group_wait: 30`, which has no unit. amlint used to say nothing about most of
+  them, although Alertmanager refuses to load such a config.
+- The check [`unknown-key`](https://danikdanik2013.github.io/amlint/checks/routing/#unknown-key)
+  reports keys that Alertmanager doesn't have, for which it refuses to load the config, and says
+  what you probably meant: `reciever` is `receiver`, and `send_resolved` goes in an entry of the
+  receiver. It knows every key of Alertmanager 0.35.1, compared with the real `amtool`.
+- Values of the `alertmanager` Helm chart, with the config under a top-level `config:`, are read
+  and merged over [the chart's defaults](https://danikdanik2013.github.io/amlint/kubernetes/#alertmanager-chart-values).
+- [Policies](https://danikdanik2013.github.io/amlint/usage/#policies): your team's own rules, under
+  `policies:` in `.amlint.yml`. For example, every `severity="critical"` alert reaches a receiver
+  with PagerDuty, staging never does, every alert is grouped by `alertname`, or no
+  `repeat_interval` is over 12 hours. `check`, `diff`, `tree` and the editor report each route
+  that breaks one as the new check `policy`, with an alert that shows it.
 - `amlint why http://alertmanager:9093 alertname=DiskFull` shows
   [why nobody was paged](https://danikdanik2013.github.io/amlint/usage/#why) for an alert that
   fires: a silence and who made it, an inhibition and the alert behind it, a time interval, a
@@ -60,6 +75,13 @@
   or turn a remark such as `description:` into a YAML comment.
 
 ### Fixed
+- Values of the `prometheus` Helm chart were merged over the defaults of kube-prometheus-stack, so
+  amlint reported an undefined `null` receiver that this chart doesn't have.
+- A value of the wrong type, such as `receiver: [default]`, ended `amlint check` and other commands
+  with a Python traceback. It is now a finding, `bad-value`, that names the place.
+- `amlint diff` missed routing changes when a matcher asks only whether a label is there, such as
+  `team!=""` or `team=""`. It said "No routing changes" even when the route for `team!=""` got
+  another receiver.
 - `amlint diff` reported a routing change when only the spelling of a duration was new, such as
   `90m` and `1h30m`.
 - A directory, a file you may not read or one that isn't UTF-8 text ended every command with a

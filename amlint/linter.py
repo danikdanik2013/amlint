@@ -2187,13 +2187,19 @@ _VALID_LEVELS = {ERROR, WARN, INFO}
 
 
 def lint(cfg: dict, ignore=None, severity=None, only=None, basedir=None,
-         rules=None, template_files=None, template_texts=None) -> List[Finding]:
+         rules=None, template_files=None, template_texts=None, policies=None,
+         unreadable=None) -> List[Finding]:
     """Run every check. `rules`, the alerting rules from amlint.rules.load_rules, adds the
     checks against Prometheus rules. `template_files` (amlint.formats.BundledTemplates) are
     the template files that ship with the config; templates: is then checked against them
     instead of files under `basedir`. `template_texts` ({absolute path, normcase'd: text})
-    is read instead of those template files on disk: an editor's unsaved changes."""
-    findings: List[Finding] = []
+    is read instead of those template files on disk: an editor's unsaved changes. `policies`
+    are the team's own rules, from amlint.policies.parse_policies. `unreadable` are the bad-value
+    findings of a config that amlint.formats.load_input read; without them, lint looks for them."""
+    if unreadable is None:
+        from .values import readable  # builds on this module too
+        cfg, unreadable = readable(cfg)
+    findings: List[Finding] = list(unreadable)
     for check in ALL_CHECKS:
         findings.extend(check(cfg))
     if template_files is not None:
@@ -2209,6 +2215,9 @@ def lint(cfg: dict, ignore=None, severity=None, only=None, basedir=None,
     if rules is not None:
         from .rules import check_rules  # imported here: rules.py builds on this module
         findings.extend(check_rules(cfg, rules))
+    if policies:
+        from .policies import check_policies  # builds on this module too
+        findings.extend(check_policies(cfg, policies))
     if severity:
         for f in findings:
             if f.code in severity and severity[f.code] in _VALID_LEVELS:

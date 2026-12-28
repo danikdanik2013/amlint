@@ -14,6 +14,99 @@ To see where a given alert ends up, run
 
 ---
 
+## bad-value
+
+**Level:** error · **amtool:** also catches it
+
+**What goes wrong:** A value has a type Alertmanager can't read there: a list where one name
+goes, text where a list goes, a time without a unit.
+
+```yaml title="Bad"
+route:
+  receiver: [default]        # a list; one name goes here
+  group_by: alertname        # a name; a list goes here
+  group_wait: 30             # 30 what?
+receivers:
+  - name: default
+    webhook_configs:
+      - url: http://alerts.example.com/hook
+```
+
+**What Alertmanager does:** Refuses to load the config, with an error such as
+`cannot unmarshal !!seq into string` or `not a valid duration string: "30"`.
+
+**How to fix:** Write what the message asks for. When amlint can tell what you meant, it says
+so: `Write group_by: [alertname].`
+
+```yaml title="Fixed"
+route:
+  receiver: default
+  group_by: [alertname]
+  group_wait: 30s
+receivers:
+  - name: default
+    webhook_configs:
+      - url: http://alerts.example.com/hook
+```
+
+**Good to know:** amlint checks routes, receivers, inhibit rules, time intervals, `templates:`
+and `global.resolve_timeout`. It doesn't check the type of every setting inside a receiver, such
+as a Slack `channel`. Values like `${WAIT}` or `{{ .wait }}`, which something fills in later, are
+left alone.
+
+---
+
+## unknown-key
+
+**Level:** error · **amtool:** also catches it
+
+**What goes wrong:** The config has a key Alertmanager doesn't have at that place. It is
+misspelled, or belongs somewhere else.
+
+```yaml title="Bad"
+route:
+  receiver: default
+  groupBy: [alertname]       # it's group_by
+receivers:
+  - name: default
+    send_resolved: true      # goes in the entry below
+    webhook_configs:
+      - url: http://alerts.example.com/hook
+```
+
+**What Alertmanager does:** Refuses to load the config:
+`field groupBy not found in type config.plain`.
+
+**How to fix:** amlint says which key you probably meant, or where the key goes:
+
+```text
+Unknown key 'groupBy'. Did you mean group_by?
+Unknown key 'send_resolved'. It goes in an entry of the receiver, such as webhook_configs.
+```
+
+```yaml title="Fixed"
+route:
+  receiver: default
+  group_by: [alertname]
+receivers:
+  - name: default
+    webhook_configs:
+      - url: http://alerts.example.com/hook
+        send_resolved: true
+```
+
+**Good to know:**
+
+- amlint knows the keys of Alertmanager 0.35. An older Alertmanager can still refuse a newer key,
+  such as `post_updates_to_thread` in `slack_configs`, and amlint doesn't say so.
+- With an Alertmanager newer than 0.35, a new key can be fine. Put
+  `# amlint: disable=unknown-key` on it until amlint knows it.
+- Keys of your own, such as `x-defaults:` for YAML anchors, aren't allowed either.
+- Grafana's files and AlertmanagerConfig resources have keys of their own. amlint doesn't check
+  those.
+
+---
+
 ## no-root-route
 
 **Level:** error · **amtool:** also catches it
@@ -538,6 +631,52 @@ route:
         - severity="critical"
         - component="disk"
       receiver: db-pager
+```
+
+---
+
+## policy
+
+**Level:** error · **amtool:** doesn't catch it
+
+**What goes wrong:** The config breaks one of your team's own rules, from `policies:` in
+[`.amlint.yml`](../usage.md#policies). This check does nothing until you write some.
+
+```yaml title=".amlint.yml"
+policies:
+  - name: Critical alerts page somebody
+    matchers: [severity="critical"]
+    reach: {integration: pagerduty}
+```
+
+```yaml title="Bad"
+route:
+  receiver: slack            # critical alerts of other teams stay here
+  routes:
+    - matchers: [severity="critical", team="db"]
+      receiver: pager
+receivers:
+  - name: slack
+    slack_configs:
+      - api_url_file: /etc/alertmanager/slack-url
+        channel: '#alerts'
+  - name: pager
+    pagerduty_configs:
+      - routing_key_file: /etc/alertmanager/pagerduty-key
+```
+
+**What Alertmanager does:** Routes alerts as the config says. It doesn't know what your team
+agreed on.
+
+**How to fix:** Change the route that amlint names, so that the alert in the message passes.
+To allow an exception, put `# amlint: disable=policy` on that line, with the reason.
+
+```yaml title="Fixed"
+route:
+  receiver: slack
+  routes:
+    - matchers: [severity="critical"]
+      receiver: pager
 ```
 
 ---

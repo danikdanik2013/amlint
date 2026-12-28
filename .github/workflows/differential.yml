@@ -19,6 +19,8 @@ on:
       - amlint/replay.py
       - amlint/live.py
       - amlint/why.py
+      - amlint/values.py
+      - amlint/keys.py
       - tests/differential/**
       - scripts/fetch_alertmanager.py
       - scripts/differential.sh
@@ -36,6 +38,8 @@ on:
       - amlint/replay.py
       - amlint/live.py
       - amlint/why.py
+      - amlint/values.py
+      - amlint/keys.py
       - tests/differential/**
       - scripts/fetch_alertmanager.py
       - scripts/differential.sh

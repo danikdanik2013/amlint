@@ -81,7 +81,7 @@ Every YAML file that holds an Alertmanager config, in any format `amlint check` 
 
 - a document with `route:` or `receivers:` at the top
 - a Kubernetes Secret or ConfigMap with an `alertmanager.yaml` key
-- kube-prometheus-stack Helm values (`alertmanager:`), or a Mimir or Cortex config
+- the values of a Helm chart (kube-prometheus-stack, prometheus, alertmanager), or a Mimir or Cortex config
   (`alertmanager_config:`)
 - prometheus-operator `AlertmanagerConfig` resources
 
@@ -198,14 +198,14 @@ template files. The server needs no initialization options.
 ## Configure the checks
 
 The editor reads the same [project config](usage.md#project-config) as the CLI: `ignore`,
-`severity` and `rules` from `.amlint.yml`, `.amlint.yaml` or `pyproject.toml` in the
-workspace folder. A file outside any workspace folder uses the config next to it. Edits to
+`severity`, `rules` and [`policies`](usage.md#policies) from `.amlint.yml`, `.amlint.yaml` or
+`pyproject.toml` in the workspace folder. A file outside any workspace folder uses the config next to it. Edits to
 the project config apply at the next change to the file; VS Code re-lints open files right
 away.
 
 With `rules:` set, the [checks against your Prometheus rules](usage.md#checking-against-prometheus-rules)
 run as you type too. amlint reads the rule files again when one of them changes. If a glob
-matches nothing, a warning on the first line says so.
+matches nothing, or a policy has a mistake, a warning on the first line says so.
 
 ## Limits
 

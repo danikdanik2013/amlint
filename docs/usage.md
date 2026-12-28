@@ -89,7 +89,7 @@ Each finding shows:
 ### Kubernetes, Helm, Mimir and Grafana
 
 Besides a plain `alertmanager.yml`, amlint reads a Kubernetes Secret or ConfigMap holding
-`alertmanager.yaml`, kube-prometheus-stack Helm values, a Mimir or Cortex tenant config,
+`alertmanager.yaml`, the values of a Helm chart, a Mimir or Cortex tenant config,
 prometheus-operator `AlertmanagerConfig` resources, which it merges the way the operator
 does, and Grafana Alerting's provisioning files and exports. It detects the format; `--input-format` overrides that. Findings point at the line in
 the file you passed. `diff`, `tree`, `route` and `test` take `--input-format` and
@@ -154,9 +154,71 @@ from. If there is none, it reads `[tool.amlint]` from `pyproject.toml` in that d
 | `severity` | Sets a check's level to `error`, `warn` or `info` | `check`, `diff`, `tree`, `lsp` |
 | `rules` | Globs of [Prometheus rule files](#checking-against-prometheus-rules), relative to the config file's directory. Added to any `--rules` | `check`, `lsp` |
 | `tests` | Maps config files to their [`amlint test`](#test) files (a glob or a list of globs), relative to the config file's directory | `test`, `lsp` |
+| `policies` | [Your team's own rules](#policies) for every config | `check`, `diff`, `tree`, `lsp` |
 
 **Good to know:** amlint doesn't look in parent directories or next to the config file. Only
 the first file found is read, so `pyproject.toml` is ignored when `.amlint.yml` exists.
+
+### Write your team's own rules { #policies }
+
+Some mistakes are only mistakes for your team: a critical alert that pages nobody, or a
+reminder that comes once a day. Write such rules under `policies:` in `.amlint.yml`:
+
+```yaml title=".amlint.yml"
+policies:
+  - name: Critical alerts page somebody
+    matchers: [severity="critical"]
+    reach: {integration: pagerduty}
+
+  - name: Staging never pages
+    matchers: [env="staging"]
+    never_reach: {integration: [pagerduty, opsgenie]}
+
+  - name: Group by alert, remind twice a day
+    group_by: [alertname]
+    repeat_interval: {max: 12h}
+```
+
+amlint sends alerts through the routes, as [`amlint route`](#route) does. For each route that
+breaks a rule, it shows an alert that proves it:
+
+```text
+  ✖  ERROR  [policy]  ·  alertmanager.yml:11:7  ·  route.routes[1]
+     Policy 'Critical alerts page somebody': an alert with severity=critical, team=web reaches
+only web-slack, which has no pagerduty integration.
+```
+
+Each policy has a `name`, and at least one thing to ask for:
+
+| Key | What it asks for |
+|-----|------------------|
+| `matchers` | Which alerts the policy is about, written as in a route. Without it, all alerts |
+| `reach` | At least one receiver of the alert has this `integration`, or is this `receiver` |
+| `never_reach` | No receiver of the alert has this `integration`, or is this `receiver` |
+| `group_by` | The alerts are grouped by at least these labels. `['...']` passes |
+| `group_wait`, `group_interval`, `repeat_interval` | The time is at least `min` and at most `max`. Alertmanager's defaults count too |
+
+`integration` is the name of a receiver's key without `_configs`: `pagerduty`, `slack`,
+`webhook`. For Grafana, it is the type of the contact point. `integration` and `receiver` take
+one name or a list, and any of them is enough.
+
+- **To allow an exception,** put `# amlint: disable=policy` on the line amlint prints, or leave
+  the alert out of the policy: `matchers: [severity="critical", alertname!="Watchdog"]`.
+- **To start gently,** set `severity: {policy: warn}`. Warnings fail the build only with
+  `--strict`.
+- **A mistake in a policy stops amlint** with exit code `2`, so a typo can't switch a rule off.
+- **Only routes count.** Inhibitions, silences and time intervals can still hold an alert back.
+  Check those with [`amlint test`](#test).
+- **On a big route tree** amlint tries 5000 combinations of the labels in your routes for each
+  policy, picked so that they cover every route.
+
+=== "pyproject.toml"
+    ```toml
+    [[tool.amlint.policies]]
+    name = "Critical alerts page somebody"
+    matchers = ['severity="critical"']
+    reach = {integration = "pagerduty"}
+    ```
 
 ### Silence one finding in the config { #inline-suppressions }
 
@@ -797,10 +859,10 @@ with the same simulation as [`route`](#route), and lists the ones that come out 
 ??? note "How amlint picks the label sets"
     The label sets come from the matchers of both configs: for every label, the values used
     with `=` and `!=`, a few strings each `=~` / `!~` regex fully matches, and the label
-    being absent. Small configs get every combination. Larger ones get, for every route, a
-    label set that reaches it and one that stops on it, then single-label variations of
-    those, spread evenly over the routes and capped at 5000 label sets. The summary says
-    when the cap was hit.
+    being absent. A matcher such as `team!=""` adds a made-up value, `x`. Small configs get
+    every combination. Larger ones get, for every route, a label set that reaches it and one
+    that stops on it, then single-label variations of those, spread evenly over the routes
+    and capped at 5000 label sets. The summary says when the cap was hit.
 
 ### Fail CI when an alert loses a receiver { #fail-on-lost }
 
@@ -1526,7 +1588,7 @@ $ amlint fix --diff alertmanager.yml
   can't make such a change, it leaves that spot as it was and prints `✗ left`.
 - Only the rewritten keys change. Comments on the `match:` entries move to the new ones.
 - `--diff` exits `1` when there is something to change, so CI can require the new syntax.
-- It rewrites plain configs and kube-prometheus-stack Helm values. A config inside a Secret,
+- It rewrites plain configs and Helm values. A config inside a Secret,
   a ConfigMap or a Mimir string is checked, but not rewritten.
 - `# amlint: disable=deprecated-match` comments and `ignore:` in the
   [project config](#project-config) keep a spot as it is.

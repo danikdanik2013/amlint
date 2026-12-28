@@ -515,6 +515,43 @@ def test_project_rules_that_cant_be_read_are_reported(lsp, tmp_path):
     assert "'missing/*.yml' matches no files" in warning["message"]
 
 
+def test_policies_from_project_config_in_the_editor(lsp, tmp_path):
+    policy = "policies: [{name: Reminders, repeat_interval: {max: 1h}}]\n"
+    (tmp_path / ".amlint.yml").write_text(policy)
+    config, text = _uri(tmp_path / "alertmanager.yml"), """\
+route:
+  receiver: default
+  repeat_interval: 4h
+receivers: [{name: default}]
+"""
+    client = lsp(root=tmp_path)
+    diag = _by_code(client.open(config, text))["policy"]
+    assert diag["message"].startswith("Policy 'Reminders': repeat_interval is 4h for alerts")
+    assert diag["severity"] == 1 and diag["codeDescription"]["href"].endswith("/routing/#policy")
+
+    (tmp_path / ".amlint.yml").write_text(policy.replace("max", "most"))
+    diags = client.change(config, text + "\n", 2)
+    assert "policy" not in _by_code(diags)
+    [warning] = [d for d in diags if "policies" in d["message"]]
+    assert warning["severity"] == 2 and "repeat_interval: needs min: or max:" in warning["message"]
+
+
+def test_values_of_the_wrong_type_in_the_editor(lsp, tmp_path):
+    uri = _uri(tmp_path / "alertmanager.yml")
+    client = lsp(root=tmp_path)
+    diags = _by_code(client.open(uri, """\
+global: [1]
+route:
+  receiver: [default]
+  routes: {receiver: default, matchers: 5}
+receivers: [{name: default, slack_configs: 5}]
+"""))
+    assert diags["bad-value"]["codeDescription"]["href"].endswith("/routing/#bad-value")
+    assert _symbols(client, uri)
+    client.request("textDocument/hover", {"textDocument": {"uri": uri},
+                                          "position": {"line": 2, "character": 4}})
+
+
 # ── Outline ───────────────────────────────────────────────────────────
 
 def _symbols(client, uri):

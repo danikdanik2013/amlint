@@ -460,7 +460,7 @@ def _equal_values(rule: _InhibitRule, labels: Mapping[str, str]) -> Tuple[str, .
 
 MAX_LABEL_SETS = 5000
 _EXAMPLES_PER_REGEX = 6
-_CHAR_POOL = "a0x-_. A"
+_CHAR_POOL = "xa0-_. A"
 _SETTINGS = (
     "group_by", "group_wait", "group_interval", "repeat_interval",
     "mute_time_intervals", "active_time_intervals",
@@ -532,7 +532,13 @@ def _domains(routers: Sequence[Router],
     for conj in itertools.chain([more], (c for r in routers for c, _ in r._paths())):
         for label, op, value in conj:
             values = domains.setdefault(label, [None])
-            for v in [value] if isinstance(value, str) else _regex_examples(value):
+            examples = [value] if isinstance(value, str) else _regex_examples(value)
+            absent = _matcher_ok(op, value, "")
+            if absent == (op in ("=", "=~")):
+                # team="" or team!="": here an absent label doesn't stand for the values that no
+                # route mentions, so one of those is needed too
+                examples += [v for v in _CHAR_POOL if _matcher_ok(op, value, v) != absent][:1]
+            for v in examples:
                 # an empty value is the same as the label being absent
                 if v and v not in values:
                     values.append(v)
@@ -586,10 +592,17 @@ def _variants(labels: Dict[str, str], domains) -> Iterator[Dict[str, str]]:
 
 
 def probe_label_sets(
-    routers: Sequence[Router], limit: int = MAX_LABEL_SETS
+    routers: Sequence[Router], limit: int = MAX_LABEL_SETS, target: Sequence[_Matcher] = ()
 ) -> Tuple[List[Dict[str, str]], bool]:
-    """Label sets that exercise the given route trees; True if `limit` cut the list short."""
-    domains = _domains(routers)
+    """Label sets that exercise the given route trees; True if `limit` cut the list short. Only
+    the ones that pass the matchers in `target`."""
+    target = list(target)
+    domains = _domains(routers, target)
+    for label in {m[0] for m in target}:
+        mine = [m for m in target if m[0] == label]
+        domains[label] = [v for v in domains[label] if _matches(mine, {label: v or ""})]
+        if not domains[label]:
+            return [], False
     total = 1
     for values in domains.values():
         total *= len(values)
@@ -616,10 +629,10 @@ def probe_label_sets(
     bases = []
     for router in routers:
         for conj, route in router._paths():
-            labels = _reaching(conj, domains)
+            labels = _reaching(conj + target, domains)
             if labels is not None:
                 bases.append(labels)
-                stop = _stopping(conj, route, domains, labels)
+                stop = _stopping(conj + target, route, domains, labels)
                 if stop is not None:
                     bases.append(stop)
     for labels in bases:

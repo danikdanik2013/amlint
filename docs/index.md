@@ -48,6 +48,7 @@ fix a finding, run `amlint explain <check>`, for example `amlint explain unreach
 | See whether Alertmanager runs the config in your repository | `amlint diff http://alertmanager:9093 alertmanager.yml` | [Usage](usage.md#running) |
 | See why an alert that fires pages nobody | `amlint why http://alertmanager:9093 alertname=DiskFull` | [Usage](usage.md#why) |
 | Catch routes for alerts that don't exist | `amlint check … --rules 'rules/*.yml'` | [Prometheus rules](checks/rules.md) |
+| Make sure every critical alert pages somebody | `amlint check …` with `policies:` in `.amlint.yml` | [Usage](usage.md#policies) |
 | Rewrite deprecated `match:` syntax as `matchers:` | `amlint fix alertmanager.yml` | [Usage](usage.md#fix) |
 | Lint a Secret, Helm values or Mimir config | `amlint check alertmanager-secret.yaml` | [Kubernetes, Grafana & Mimir](kubernetes.md) |
 | Lint Grafana Alerting's notification policies | `amlint check provisioning/alerting/*.yaml` | [Grafana Alerting](kubernetes.md#grafana) |
@@ -56,7 +57,7 @@ fix a finding, run `amlint explain <check>`, for example `amlint explain unreach
 
 ## What it catches
 
-There are 49 checks. 27 of them find configs that amtool accepts but that don't behave the
+There are 52 checks. 28 of them find configs that amtool accepts but that don't behave the
 way you expect, or use syntax Alertmanager has deprecated:
 
 - **Alerts that reach nobody.** A route points at a receiver with no integration, or a
@@ -72,10 +73,12 @@ way you expect, or use syntax Alertmanager has deprecated:
 - **Routes for alerts that don't exist.** With `--rules`, a typo in an `alertname` stops
   being silent.
 - **Deprecated syntax** such as `match:`, which [`amlint fix`](usage.md#fix) rewrites.
+- **Your team's own rules**, once you write them in [`.amlint.yml`](usage.md#policies): critical
+  alerts reach PagerDuty, staging never pages, no `repeat_interval` over 12 hours.
 - **Secrets in plain text**: API keys and webhook URLs written into the config instead of
   read from a file.
 
-The other 22 repeat what amtool already rejects, so one tool gives you one report.
+The other 24 repeat what amtool already rejects, so one tool gives you one report.
 [See all checks](checks/index.md).
 
 ## Why not just amtool?

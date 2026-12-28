@@ -10,6 +10,8 @@
 # syntactically/structurally valid, load fine, and Alertmanager runs without complaint —
 # they just don't do what you meant.
 ALSO_CAUGHT_BY_AMTOOL = {
+    "unknown-key",
+    "bad-value",
     "undefined-receiver",
     "undefined-time-interval",
     "bad-regex",
@@ -37,10 +39,10 @@ ALSO_CAUGHT_BY_AMTOOL = {
 # The docs page (docs/checks/<page>.md) with a section for each check, headed by its code.
 _DOCS_PAGES = {
     "routing": (
-        "no-root-route", "invalid-root-route", "undefined-receiver", "groupby-ellipsis",
-        "bad-regex", "bad-matcher", "bad-match-label", "unreachable-route",
+        "bad-value", "unknown-key", "no-root-route", "invalid-root-route", "undefined-receiver",
+        "groupby-ellipsis", "bad-regex", "bad-matcher", "bad-match-label", "unreachable-route",
         "route-match-collision", "shadowed-route", "stripped-brace", "useless-continue",
-        "deep-nesting", "deprecated-match",
+        "deep-nesting", "deprecated-match", "policy",
     ),
     "receivers": (
         "duplicate-receiver", "empty-receiver", "unused-receiver", "template-file-missing",
@@ -73,6 +75,108 @@ def docs_url(code: str) -> str:
 
 
 EXPLAINS = {
+    "bad-value": {
+        "level": "error",
+        "summary": "A value has a type Alertmanager can't read there.",
+        "why": (
+            "Alertmanager reads each setting as one type: a receiver is a single name, "
+            "group_by is a list, group_wait is a duration with a unit. With anything else "
+            "it refuses to load the config, so a reload keeps the old one and a restart "
+            "leaves you without an Alertmanager. The other checks go on with what you most "
+            "likely meant."
+        ),
+        "bad": """\
+route:
+  receiver: [default]        # a list; one name goes here
+  group_by: alertname        # a name; a list goes here
+  group_wait: 30             # 30 what?
+receivers:
+  - name: default
+    webhook_configs:
+      - url: 'http://example.org/hook'""",
+        "good": """\
+route:
+  receiver: default
+  group_by: [alertname]
+  group_wait: 30s
+receivers:
+  - name: default
+    webhook_configs:
+      - url: 'http://example.org/hook'""",
+    },
+
+    "unknown-key": {
+        "level": "error",
+        "summary": "A key Alertmanager doesn't have at this place, such as a misspelled one.",
+        "why": (
+            "Alertmanager reads its config strictly: with a key it doesn't know, it refuses to "
+            "load the whole config. amlint knows every key up to Alertmanager 0.35 and says "
+            "which one you probably meant, or where the key goes. The other checks go on as if "
+            "it were spelled right."
+        ),
+        "bad": """\
+route:
+  receiver: default
+  groupBy: [alertname]       # it's group_by
+receivers:
+  - name: default
+    send_resolved: true      # goes in the entry below
+    webhook_configs:
+      - url: 'http://example.org/hook'""",
+        "good": """\
+route:
+  receiver: default
+  group_by: [alertname]
+receivers:
+  - name: default
+    webhook_configs:
+      - url: 'http://example.org/hook'
+        send_resolved: true""",
+    },
+
+    "policy": {
+        "level": "error",
+        "summary": "The config breaks one of your own rules, from policies: in .amlint.yml.",
+        "why": (
+            "A config can be valid and still not do what your team agreed on, such as "
+            "'critical alerts page somebody'. amlint sends alerts through the routes, the way "
+            "Alertmanager does, and reports each route where one breaks a policy, with an "
+            "alert that shows it. Fix the route, or allow the exception with "
+            "`# amlint: disable=policy` on it."
+        ),
+        "bad": """\
+# .amlint.yml has this policy:
+#   policies:
+#     - name: Critical alerts page somebody
+#       matchers: [severity="critical"]
+#       reach: {integration: pagerduty}
+route:
+  receiver: slack            # critical alerts of other teams stay here
+  routes:
+    - matchers: [severity="critical", team="db"]
+      receiver: pager
+receivers:
+  - name: slack
+    slack_configs:
+      - api_url: 'https://hooks.slack.com/...'
+  - name: pager
+    pagerduty_configs:
+      - routing_key: 'your-key'""",
+        "good": """\
+route:
+  receiver: slack
+  routes:
+    - matchers: [severity="critical"]
+      receiver: pager
+receivers:
+  - name: slack
+    slack_configs:
+      - api_url: 'https://hooks.slack.com/...'
+  - name: pager
+    pagerduty_configs:
+      - routing_key: 'your-key'""",
+    },
+
     "undefined-receiver": {
         "level": "error",
         "summary": "A route references a receiver name that is not defined in receivers:",

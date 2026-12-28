@@ -6565,7 +6565,7 @@ def test_diff_with_a_running_alertmanager(running, capsys, tmp_path):
         assert doc["routing"]["changes"] == [] == doc["routing"]["inhibition"]
         code, out, _ = _main(capsys, "diff", *pair, "--format", "markdown")
         assert code == 0 and out == ("### amlint diff\n\nNo routing changes · findings not "
-                                     "compared · 2 label sets checked\n")
+                                     "compared · 4 label sets checked\n")
     (tmp_path / "alertmanager.yml").write_text(
         _DEPLOYED.replace("receiver: db-pager, match", "receiver: default, match")
         + "inhibit_rules: [{source_matchers: [a=b], target_matchers: [c=d], equal: [e]}]\n")
@@ -6967,3 +6967,591 @@ def test_why_bad_input(running, capsys):
     assert code == 2 and "see --header and --http-config" in err
     running.alerts = []
     assert _main(capsys, "why", running.url, "a=b", "--header", "X-Scope-OrgID: team-a")[0] == 1
+
+
+# ── policies: in .amlint.yml ─────────────────────────────────────────
+
+_POLICY_CONFIG = """\
+global: {resolve_timeout: 5m}
+route:
+  receiver: chat
+  group_by: [alertname, cluster]
+  repeat_interval: 4h
+  routes:
+    - receiver: pager
+      matchers: [team="db", severity="critical"]
+      group_by: [cluster]
+    - receiver: pager
+      matchers: [team="web"]
+      repeat_interval: 1d
+      routes:
+        - receiver: chat
+          matchers: [severity="warning"]
+receivers:
+  - {name: chat, slack_configs: [{channel: "#a", api_url_file: /a}]}
+  - {name: pager, pagerduty_configs: [{routing_key_file: /a}]}
+"""
+
+
+def _policies(*policies):
+    from amlint.policies import parse_policies
+    return parse_policies({"policies": list(policies)})
+
+
+def _policy_findings(config, *policies):
+    return [(f.where, f.msg) for f in lint(yaml.safe_load(config), policies=_policies(*policies))
+            if f.code == "policy"]
+
+
+def test_policy_reach():
+    critical = {"name": "Critical pages", "matchers": ['severity="critical"']}
+    assert _policy_findings(_POLICY_CONFIG, {**critical, "reach": {"integration": "pagerduty"}}) \
+        == [("route", "Policy 'Critical pages': an alert with severity=critical reaches only chat, "
+                      "which has no pagerduty integration.")]
+    assert _policy_findings(_POLICY_CONFIG, {**critical, "reach": {"receiver": "pager"}}) == [
+        ("route", "Policy 'Critical pages': an alert with severity=critical reaches only chat, "
+                  "not pager.")]
+    # one of several is enough
+    for reach in ({"integration": ["pagerduty", "slack"]}, {"receiver": ["pager", "chat"]},
+                  {"integration": "pagerduty", "receiver": "chat"}):
+        assert _policy_findings(_POLICY_CONFIG, {**critical, "reach": reach}) == []
+    # and only the alerts of the policy count
+    assert _policy_findings(_POLICY_CONFIG, {
+        "name": "x", "matchers": ['severity="critical"', 'team=~"db|web"'],
+        "reach": {"integration": "pagerduty"}}) == []
+    [(where, msg)] = _policy_findings(_POLICY_CONFIG, {
+        "name": "x", "matchers": ['team="web"'], "reach": {"receiver": ["pager", "sms"]}})
+    assert where == "route.routes[1].routes[0]"
+    assert msg == ("Policy 'x': an alert with severity=warning, team=web reaches only chat, not "
+                   "pager or sms. This config has no receiver 'sms'.")
+
+
+def test_policy_explain_example():
+    from amlint.explains import EXPLAINS
+    bad, good = (EXPLAINS["policy"][key] for key in ("bad", "good"))
+    head = "".join(line[2:] for line in bad.splitlines(True)[1:5])
+    [policy] = yaml.safe_load(head)["policies"]
+    assert [where for where, _ in _policy_findings(bad, policy)] == ["route"]
+    assert _policy_findings(good, policy) == []
+
+
+def test_policy_reach_follows_continue():
+    config = """\
+route:
+  receiver: chat
+  routes:
+    - {receiver: pager, matchers: [team!="web"], continue: true}
+    - {receiver: chat, matchers: [severity="critical"]}
+receivers:
+  - {name: chat, slack_configs: [{channel: "#a", api_url_file: /a}]}
+  - {name: pager, pagerduty_configs: [{routing_key_file: /a}]}
+"""
+    policy = {"name": "x", "matchers": ['severity="critical"'],
+              "reach": {"integration": "pagerduty"}}
+    assert _policy_findings(config, policy) == [(
+        "route.routes[1]", "Policy 'x': an alert with severity=critical, team=web reaches only "
+                           "chat, which has no pagerduty integration.")]
+    assert _policy_findings(config.replace(' matchers: [team!="web"],', ""), policy) == []
+
+
+def test_policy_never_reach():
+    policy = {"name": "Warnings don't page", "matchers": ['severity="warning"'],
+              "never_reach": {"integration": ["pagerduty", "opsgenie"]}}
+    assert _policy_findings(_POLICY_CONFIG, policy) == []
+    config = _POLICY_CONFIG.replace('severity="warning"', 'severity="info"')
+    assert _policy_findings(config, policy) == [(
+        "route.routes[1]", "Policy 'Warnings don't page': an alert with severity=warning, team=web "
+                           "reaches pager, which has a pagerduty integration.")]
+    assert _policy_findings(config, {**policy, "never_reach": {"receiver": "pager"}}) == [(
+        "route.routes[1]", "Policy 'Warnings don't page': an alert with severity=warning, team=web "
+                           "reaches pager.")]
+
+
+def test_policy_group_by():
+    policy = {"name": "g", "group_by": ["alertname"]}
+    assert _policy_findings(_POLICY_CONFIG, policy) == [(
+        "route.routes[0]", "Policy 'g': alerts such as severity=critical, team=db aren't grouped "
+                           "by alertname: group_by is [cluster].")]
+    config = _POLICY_CONFIG.replace("[cluster]", "['...']")
+    assert _policy_findings(config, policy) == []  # every label
+    # what a parent sets is reported once, there
+    config = _POLICY_CONFIG.replace("  group_by: [alertname, cluster]\n", "")
+    assert [w for w, _ in _policy_findings(config, policy)] == ["route", "route.routes[0]"]
+    assert _policy_findings(config, policy)[0][1] == (
+        "Policy 'g': alerts with none of the labels in your routes aren't grouped by alertname: no "
+        "group_by is set.")
+    config = _POLICY_CONFIG.replace("[cluster]", "[]")
+    assert _policy_findings(config, policy)[0][1].endswith("by alertname: group_by is [].")
+
+
+def test_policy_timings():
+    policy = {"name": "t", "repeat_interval": {"max": "12h"}}
+    assert _policy_findings(_POLICY_CONFIG, policy) == [(
+        "route.routes[1]", "Policy 't': repeat_interval is 1d for alerts such as team=web, over "
+                           "the maximum of 12h.")]
+    assert _policy_findings(_POLICY_CONFIG, {"name": "t", "repeat_interval": {"max": "24h"}}) == []
+    assert _policy_findings(_POLICY_CONFIG, {**policy, "matchers": ['team="db"']}) == []
+    policy = {"name": "t", "group_wait": {"min": "1m", "max": "2m"}}
+    assert _policy_findings(_POLICY_CONFIG, policy) == [(
+        "route", "Policy 't': group_wait is 30s (Alertmanager's default) for alerts with none of "
+                 "the labels in your routes, under the minimum of 1m.")]
+
+
+def test_policy_needs_a_config_that_can_be_simulated():
+    policy = {"name": "t", "group_by": ["alertname"]}
+    config = _POLICY_CONFIG.replace('team="web"', 'team=~"\\\\pL+"')
+    [(where, msg)] = _policy_findings(config, policy)
+    assert where == "route" and msg.startswith("Your policies aren't checked: route.routes[1]: ")
+    assert _policy_findings("receivers: [{name: a}]", policy) == []  # no-root-route says it
+
+
+@pytest.mark.parametrize("policies, problem", [
+    ({"a": 1}, "policies: in .amlint.yml must be a list"),
+    (["x"], "policies[0] in .amlint.yml must have a name and what it asks for"),
+    ([{"group_by": ["a"]}], "policies[0] in .amlint.yml needs a name"),
+    ([{"name": "x"}], "policy 'x' in .amlint.yml asks for nothing. Add reach, never_reach, "
+                      "group_by, group_wait, group_interval or repeat_interval"),
+    ([{"name": "x", "raech": {}}], "policy 'x' in .amlint.yml has an unknown key 'raech'. Did you "
+                                   "mean 'reach'?"),
+    ([{"name": "x", "matchers": ["a"], "group_by": ["b"]}],
+     "policy 'x' in .amlint.yml: cannot parse matcher 'a'"),
+    ([{"name": "x", "matchers": ['a=~"("'], "group_by": ["b"]}], "policy 'x' in .amlint.yml: "),
+    ([{"name": "x", "matchers": ['a="1"', 'a="2"'], "group_by": ["b"]}],
+     "policy 'x' in .amlint.yml: amlint found no alert that its matchers match"),
+    ([{"name": "x", "reach": "pagerduty"}],
+     "policy 'x' in .amlint.yml: reach: needs integration: or receiver:, as in "
+     "reach: {integration: pagerduty}"),
+    ([{"name": "x", "reach": {"integration": "pagerdutty"}}],
+     "policy 'x' in .amlint.yml: there is no integration 'pagerdutty'. Did you mean 'pagerduty'?"),
+    ([{"name": "x", "reach": {"receiver": []}}], "policy 'x' in .amlint.yml: reach: receiver: "
+                                                 "needs a name or a list of names"),
+    ([{"name": "x", "repeat_interval": "12h"}],
+     "policy 'x' in .amlint.yml: repeat_interval: needs min: or max:, as in "
+     "repeat_interval: {max: 12h}"),
+    ([{"name": "x", "repeat_interval": {"max": "12 hours"}}],
+     "policy 'x' in .amlint.yml: repeat_interval: '12 hours' is not a duration such as 12h"),
+    ([{"name": "x", "repeat_interval": {"min": "2h", "max": "1h"}}],
+     "policy 'x' in .amlint.yml: repeat_interval: min: 2h is more than max: 1h"),
+    ([{"name": "x", "group_by": {"a": 1}}], "policy 'x' in .amlint.yml: group_by: needs a name or "
+                                            "a list of names"),
+])
+def test_bad_policies(policies, problem, tmp_path, monkeypatch, capsys):
+    from amlint.config import ConfigError
+    from amlint.policies import parse_policies
+    with pytest.raises(ConfigError) as e:
+        parse_policies({"policies": policies})
+    assert str(e.value).startswith(problem)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".amlint.yml").write_text(json.dumps({"policies": policies}))
+    (tmp_path / "a.yml").write_text(_POLICY_CONFIG)
+    for argv in (["check", "a.yml"], ["tree", "a.yml"], ["diff", "a.yml", "a.yml"]):
+        code, out, err = _main(capsys, *argv)
+        assert (code, out) == (2, "")
+        assert err.startswith(f"Cannot use the project config: {problem}")
+
+
+def test_diff_sees_routes_for_any_value_of_a_label(tmp_path, capsys):
+    """`team!=""` and `team=""` tell alerts with the label from those without, and name no value
+    to try."""
+    config = """\
+route:
+  receiver: a
+  routes:
+    - {receiver: a, matchers: [team="db"]}
+    - {receiver: b, matchers: ['MATCHER']}
+receivers: [{name: a}, {name: b}, {name: c}]
+"""
+    for matcher in ('team!=""', 'team!~"|db"', 'team=~".+"'):
+        (tmp_path / "old.yml").write_text(config.replace("MATCHER", matcher))
+        (tmp_path / "new.yml").write_text(
+            config.replace("MATCHER", matcher).replace("receiver: b", "receiver: c"))
+        _, out, _ = _main(capsys, "diff", str(tmp_path / "old.yml"), str(tmp_path / "new.yml"))
+        assert "team=x\n    receivers   b → c" in out, matcher
+    for matcher in ('team=""', 'team=~"db|"', 'team!~".+"'):  # the others stay on the root route
+        for name, receiver in (("old.yml", "a"), ("new.yml", "c")):
+            (tmp_path / name).write_text(config.replace("MATCHER", matcher).replace(
+                "  receiver: a\n", f"  receiver: {receiver}\n", 1))
+        _, out, _ = _main(capsys, "diff", str(tmp_path / "old.yml"), str(tmp_path / "new.yml"))
+        assert "team=x\n    receivers   a → c" in out, matcher
+
+
+def test_policies_in_the_commands(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".amlint.yml").write_text("""\
+policies:
+  - name: Reminders twice a day
+    repeat_interval: {max: 12h}
+""")
+    (tmp_path / "new.yml").write_text(_POLICY_CONFIG)
+    (tmp_path / "old.yml").write_text(_POLICY_CONFIG.replace("1d", "12h"))
+    code, out, _ = _main(capsys, "check", "new.yml", "--format", "json")
+    [f] = json.loads(out)
+    assert code == 1 and (f["code"], f["level"], f["line"]) == ("policy", "error", 10)
+    assert _main(capsys, "check", "old.yml")[0] == 0
+    assert _main(capsys, "check", "new.yml", "--ignore", "policy")[0] == 0
+    code, out, _ = _main(capsys, "diff", "old.yml", "new.yml")
+    assert code == 1 and "NEW    [policy]" in out
+    assert "(policy)" in _main(capsys, "tree", "new.yml")[1]
+    # an exception for one route
+    (tmp_path / "new.yml").write_text(_POLICY_CONFIG.replace(
+        "    - receiver: pager\n      matchers: [team=\"web\"]",
+        "    - receiver: pager  # amlint: disable=policy\n      matchers: [team=\"web\"]"))
+    assert _main(capsys, "check", "new.yml")[0] == 0
+    # and a lower level
+    (tmp_path / "new.yml").write_text(_POLICY_CONFIG)
+    with open(tmp_path / ".amlint.yml", "a") as f:
+        f.write("severity: {policy: warn}\n")
+    assert _main(capsys, "check", "new.yml")[0] == 0
+
+
+def test_policies_agree_with_every_alert():
+    """On random trees, small enough to try every alert: a violation is reported if and only if
+    there is one, and its example shows it."""
+    import itertools
+    import random
+
+    from amlint.routing import Router
+    rng = random.Random(3)
+    kinds = {"a": "slack", "b": "pagerduty", "c": "webhook"}
+
+    def tree(depth):
+        node = {"receiver": rng.choice("abc")} if depth == 0 or rng.random() < 0.7 else {}
+        if depth:
+            node["matchers"] = [
+                f'{rng.choice("xyz")}{rng.choice(("=", "!="))}"{rng.choice(("1", "2", ""))}"'
+                for _ in range(rng.randrange(1, 3))]
+            node["continue"] = rng.random() < 0.4
+        if depth < 2:
+            node["routes"] = [tree(depth + 1) for _ in range(rng.randrange(4))]
+        return node
+    alerts = [{k: v for k, v in zip("xyz", values) if v}
+              for values in itertools.product(("", "1", "2", "other"), repeat=3)]
+    targets = [('x="1"', lambda x: x == "1"), ('x!="1"', lambda x: x != "1"),
+               ('x!=""', bool), ('x=~"1|2"', lambda x: x in ("1", "2"))]
+    seen = set()
+    for _ in range(300):
+        cfg = {"route": tree(0), "receivers": [
+            {"name": n, f"{kind}_configs": [{"channel": "x"}]} for n, kind in kinds.items()]}
+        router = Router(cfg["route"])
+        for key in ("reach", "never_reach"):
+            matcher, chosen = rng.choice(targets)
+            policy = {"name": "p", "matchers": [matcher], key: {"integration": "pagerduty"}}
+            found = [f for f in lint(cfg, policies=_policies(policy)) if f.code == "policy"]
+            bad = [a for a in alerts if chosen(a.get("x"))
+                   and any(m.receiver == "b" for m in router.match(a)) == (key == "never_reach")]
+            assert bool(found) == bool(bad)
+            seen.add((key, bool(bad)))
+            for f in found:
+                text = re.search(r"an alert with (.*?) reaches", f.msg).group(1)
+                example = {} if text.startswith("none of") else dict(
+                    part.split("=") for part in text.split(", "))
+                assert any(m.receiver == "b" for m in router.match(example)) \
+                    == (key == "never_reach")
+                assert f.where in [m.path[-1] for m in router.match(example)]
+    assert len(seen) == 4
+
+
+# ── bad-value: a value Alertmanager can't read ───────────────────────
+
+_VALUES = """\
+global: {resolve_timeout: 5m, http_config: {}}
+templates: []
+route:
+  receiver: a
+  group_by: [x]
+  routes:
+    - {receiver: b, matchers: ['a="1"'], mute_time_intervals: [t], continue: false}
+    - {match: {a: "2"}, match_re: {b: "2"}, group_wait: 30s}
+receivers:
+  - {name: a, webhook_configs: [{url: "http://x", send_resolved: true, http_config: {}}]}
+  - {name: b, webhook_configs: [{url: "http://x"}]}
+inhibit_rules:
+  - {source_matchers: ['a="1"'], target_matchers: ['a="2"'], equal: [x]}
+time_intervals:
+  - {name: t, time_intervals: [{weekdays: [monday]}]}
+"""
+
+
+def _with_value(path: str, value):
+    """_VALUES with `value` at a dotted path."""
+    cfg = yaml.safe_load(_VALUES)
+    node, keys = cfg, [int(k) if k.isdigit() else k for k in path.split(".")]
+    for key in keys[:-1]:
+        node = node[key]
+    node[keys[-1]] = value
+    return cfg
+
+
+@pytest.mark.parametrize("path, value, where, said", [
+    ("route.receiver", ["a"], "route.receiver",
+     "receiver must be a single value, not a list. Write receiver: a."),
+    ("route.routes.0.receiver", {"b": 1}, "route.routes[0].receiver",
+     "receiver must be a single value, not a mapping."),
+    ("receivers.1.name", ["b"], "receivers[1].name",
+     "name must be a single value, not a list. Write name: b."),
+    ("time_intervals.0.name", ["t"], "time_intervals[0].name",
+     "name must be a single value, not a list. Write name: t."),
+    ("route.routes.0.mute_time_intervals", "t", "route.routes[0].mute_time_intervals",
+     "mute_time_intervals must be a list, not 't'. Write mute_time_intervals: [t]."),
+    ("route.routes.0.mute_time_intervals", [["t"]], "route.routes[0].mute_time_intervals[0]",
+     "mute_time_intervals[0] must be a single value, not a list. Write t."),
+    ("route.group_by", "x", "route.group_by",
+     "group_by must be a list, not 'x'. Write group_by: [x]."),
+    ("route.group_by", [None], "route.group_by[0]", "group_by[0] is empty, not a label name."),
+    ("route.routes", {"receiver": "b"}, "route.routes",
+     "routes must be a list, not a mapping. Start each entry with a dash."),
+    ("route.routes.1", None, "route.routes[1]", "routes[1] is empty."),
+    ("route.routes.1", "b", "route.routes[1]", "routes[1] must be a mapping, not 'b'."),
+    ("route.routes.0.continue", "true", "route.routes[0].continue",
+     "continue must be true or false, not text. Remove the quotes."),
+    ("route.routes.0.continue", 1, "route.routes[0].continue",
+     "continue must be true or false, not 1."),
+    ("route.routes.0.matchers", 'a="1"', "route.routes[0].matchers",
+     "matchers must be a list, not 'a=\"1\"'."),
+    ("route.routes.1.match", [{"a": "2"}], "route.routes[1].match",
+     "match must be a mapping, not a list. Remove the dash."),
+    ("route.routes.1.match.a", ["2"], "route.routes[1].match.a",
+     "a must be a single value, not a list. Write a: 2."),
+    ("route.routes.1.group_wait", 30, "route.routes[1].group_wait",
+     "group_wait must be a duration, not 30. It needs a unit, such as 30s or 5m."),
+    ("route.routes.1.group_wait", "5 min", "route.routes[1].group_wait",
+     "group_wait must be a duration such as 30s or 5m, not '5 min'."),
+    ("global.resolve_timeout", ["5m"], "global.resolve_timeout",
+     "resolve_timeout must be a single value, not a list. Write resolve_timeout: 5m."),
+    ("global", [1], "global", "global must be a mapping, not a list."),
+    ("global.http_config", True, "global.http_config",
+     "http_config must be a mapping, not true."),
+    ("receivers.0.webhook_configs", {"url": "http://x"}, "receivers[a].webhook_configs",
+     "webhook_configs must be a list, not a mapping. Start each entry with a dash."),
+    ("receivers.0.webhook_configs", [{"url": "http://x"}, None],
+     "receivers[a].webhook_configs[1]", "webhook_configs[1] is empty."),
+    ("receivers.0.webhook_configs.0.send_resolved", "no",
+     "receivers[a].webhook_configs[0].send_resolved",
+     "send_resolved must be true or false, not 'no'."),
+    ("inhibit_rules.0.equal", "x", "inhibit_rules[0].equal",
+     "equal must be a list, not 'x'. Write equal: [x]."),
+    ("templates", "a.tmpl", "templates",
+     "templates must be a list, not 'a.tmpl'. Write templates: [a.tmpl]."),
+])
+def test_bad_value(path, value, where, said):
+    """One finding that names the place. The other checks see what was meant, so they add no
+    error of their own."""
+    cfg = _with_value(path, value)
+    before = json.dumps(cfg)
+    errors = [(f.code, f.where, f.msg) for f in lint(cfg) if f.level == ERROR]
+    assert errors == [
+        ("bad-value", where, f"{said} Alertmanager will refuse to load this config.")]
+    assert json.dumps(cfg) == before
+
+
+@pytest.mark.parametrize("path, value", [
+    ("route.group_by", None), ("route.routes", []), ("global", None), ("global", {}),
+    ("route.routes.1.group_wait", 0), ("route.routes.1.group_wait", None),
+    ("route.routes.0.continue", None), ("inhibit_rules.0", None), ("templates", [None]),
+    ("route.routes.1.match.a", 2), ("route.routes.1.match.a", True), ("route.receiver", "a"),
+    # filled in before Alertmanager reads the file
+    ("route.routes.1.group_wait", "${WAIT}"), ("route.routes.0.continue", "{{ .continue }}"),
+    ("route.group_by", "$(GROUP_BY)"),
+])
+def test_values_alertmanager_reads(path, value):
+    assert [f.msg for f in lint(_with_value(path, value)) if f.code == "bad-value"] == []
+
+
+def test_lint_survives_any_value():
+    """Whatever type a value has, every check runs, and `readable` changes nothing twice."""
+    import copy
+    import random
+
+    from amlint.values import readable
+    rng = random.Random(7)
+    junk = [None, 0, 5, "", "abc", [], {}, [1], [None], {"a": 1}, [[1]], True, 1.5, [{"a": 1}]]
+
+    def places(node):
+        for key in (list(node) if isinstance(node, dict) else range(len(node))):
+            yield node, key
+            if isinstance(node[key], (dict, list)):
+                yield from places(node[key])
+    for _ in range(1500):
+        cfg = yaml.safe_load(_VALUES)
+        for _ in range(rng.randrange(1, 4)):
+            node, key = rng.choice(list(places(cfg)))
+            node[key] = copy.deepcopy(rng.choice(junk))
+        lint(cfg)
+        fixed, _ = readable(cfg)
+        # an entry left empty and a duration it can't read stay as they are
+        assert [f.msg for f in readable(fixed)[1]
+                if "is empty" not in f.msg and "must be a duration" not in f.msg] == []
+
+
+def test_bad_value_in_the_commands(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    good = _VALUES.replace("receiver: b, ", "receiver: b, group_wait: 1m, ")
+    (tmp_path / "good.yml").write_text(good)
+    (tmp_path / "bad.yml").write_text(good.replace("receiver: b", "receiver: [b]").replace(
+        "match: {a: \"2\"}", "match: [[1]]"))
+    (tmp_path / "tests.yml").write_text("- {name: x, labels: {a: 1}, expect: [b]}\n")
+    warnings = ["warning: bad.yml:7: receiver must be a single value, not a list. Write receiver: "
+                "b. Alertmanager will refuse to load this config.",
+                "warning: bad.yml:8: match must be a mapping, not a list. Alertmanager will refuse "
+                "to load this config."]
+
+    code, out, err = _main(capsys, "check", "bad.yml", "--format", "json")
+    assert code == 1 and err == ""
+    assert [(f["code"], f["line"]) for f in json.loads(out) if f["level"] == "error"] == [
+        ("bad-value", 7), ("bad-value", 8)]
+    code, out, err = _main(capsys, "diff", "good.yml", "bad.yml")
+    assert code == 1 and out.count("NEW    [bad-value]") == 2 and err == ""
+    assert "→  b" in _main(capsys, "tree", "bad.yml")[1]
+    # each is said once, also when the value stays in the config
+    (tmp_path / "more.yml").write_text(good.replace("group_wait: 1m", "group_wait: 30").replace(
+        "inhibit_rules:", "  - {name: c, webhook_configs: [null]}\ninhibit_rules:"))
+    out = _main(capsys, "check", "more.yml", "--format", "json", "--only", "bad-value")[1]
+    assert [f["where"] for f in json.loads(out)] == [
+        "route.routes[0].group_wait", "receivers[c].webhook_configs[0]"]
+    # no findings here, so they say it on stderr
+    for argv in (["route", "bad.yml", "a=1"], ["test", "bad.yml", "tests.yml", "--coverage"]):
+        code, out, err = _main(capsys, *argv)
+        assert code == 0 and "b" in out and err.splitlines() == warnings
+
+
+# ── unknown-key: a key Alertmanager doesn't have there ───────────────
+
+_REFUSES = "Alertmanager will refuse to load this config."
+
+
+def _errors(cfg):
+    return [(f.code, f.where, f.msg) for f in lint(cfg) if f.level == ERROR]
+
+
+@pytest.mark.parametrize("old, new, where, said", [
+    ("    - {receiver: b", "    - {reciever: b", "route.routes[0].reciever",
+     "Unknown key 'reciever'. Did you mean receiver?"),
+    ("  group_by: [x]", "  groupBy: [x]", "route.groupBy",
+     "Unknown key 'groupBy'. Did you mean group_by?"),
+    ("inhibit_rules:", "inhibit_rule:", "inhibit_rule",
+     "Unknown key 'inhibit_rule'. Did you mean inhibit_rules?"),
+    ("receiver: a", "reciever: a", "route.reciever",
+     "Unknown key 'reciever'. Did you mean receiver?"),
+    ("send_resolved: true", "send_resolve: true", "receivers[a].webhook_configs[0].send_resolve",
+     "Unknown key 'send_resolve'. Did you mean send_resolved?"),
+    ("http_config: {}}]", "http_config: {tls_config: {ca_fil: x}}}]",
+     "receivers[a].webhook_configs[0].http_config.tls_config.ca_fil",
+     "Unknown key 'ca_fil'. Did you mean ca_file?"),
+    ("weekdays: [monday]", "weekday: [monday]", "time_intervals[0].time_intervals[0].weekday",
+     "Unknown key 'weekday'. Did you mean weekdays?"),
+    # a key of another place
+    ("  group_by: [x]", "  resolve_timeout: 5m", "route.resolve_timeout",
+     "Unknown key 'resolve_timeout'. It goes in global."),
+    ("name: b, ", "name: b, send_resolved: true, ", "receivers[b].send_resolved",
+     "Unknown key 'send_resolved'. It goes in an entry of the receiver, such as webhook_configs."),
+    ("templates: []", "slack_configs: []", "slack_configs",
+     "Unknown key 'slack_configs'. It goes in a receiver."),
+    ("equal: [x]", "matchers: [x=y]", "inhibit_rules[0].matchers",
+     "Unknown key 'matchers'. Write source_matchers and target_matchers."),
+    ("mute_time_intervals: [t]", "time_intervals: [t]", "route.routes[0].time_intervals",
+     "Unknown key 'time_intervals'. Did you mean mute_time_intervals or active_time_intervals?"),
+    ("  group_by: [x]", "  name: main", "route.name",
+     "Unknown key 'name'. No Alertmanager up to 0.35 has it here."),
+    ("  group_by: [x]", "  priority: 1", "route.priority",
+     "Unknown key 'priority'. No Alertmanager up to 0.35 has it here."),
+    ("templates: []", "x-defaults: {}", "x-defaults",
+     "Unknown key 'x-defaults'. No Alertmanager up to 0.35 has it here."),
+])
+def test_unknown_key(old, new, where, said):
+    """One finding: the other checks see the key that was meant."""
+    assert _VALUES.count(old) >= 1
+    cfg = yaml.safe_load(_VALUES.replace(old, new, 1))
+    assert _errors(cfg) == [("unknown-key", where, f"{said} {_REFUSES}")]
+
+
+def test_unknown_key_next_to_the_right_one():
+    """Then the right one counts, and nothing is guessed."""
+    cfg = yaml.safe_load(_VALUES.replace("receiver: a", "receiver: a\n  reciever: nobody", 1))
+    assert [(c, w) for c, w, _ in _errors(cfg)] == [("unknown-key", "route.reciever")]
+
+
+def test_many_unknown_keys_are_one_finding():
+    """Some other file, such as the values of a chart that has a `route:` too."""
+    cfg = yaml.safe_load("image: x\nreplicas: 1\nservice: {}\nroute: {receiver: a}\n"
+                         "receivers: [{name: a}]\nresources: {}\naffinity: {}\ntemplate: []\n")
+    assert _errors(cfg) == [
+        ("unknown-key", "template", f"Unknown key 'template'. Did you mean templates? {_REFUSES}"),
+        ("unknown-key", "image", "Unknown keys 'image', 'replicas', 'service' and 2 more. No "
+                                 f"Alertmanager up to 0.35 has them here. {_REFUSES}")]
+
+
+def test_problems_below_a_misspelled_key():
+    cfg = yaml.safe_load(_VALUES.replace("receivers:", "recievers:").replace(
+        "send_resolved: true", "send_resolve: 5"))
+    assert [(c, w) for c, w, _ in _errors(cfg)] == [
+        ("unknown-key", "recievers"),
+        ("unknown-key", "recievers[0].webhook_configs[0].send_resolve"),
+        ("bad-value", "recievers[0].webhook_configs[0].send_resolve")]
+
+
+def test_keys_of_your_own_are_fine():
+    """Labels, headers and details take any key, and a template fills in others."""
+    cfg = yaml.safe_load("""\
+route:
+  receiver: a
+  routes: [{receiver: a, match: {any label: x}, match_re: {other: x}, labels: {tier: gold}}]
+receivers:
+  - name: a
+    labels: {owner: db}
+    email_configs: [{to: a@b.c, smarthost: "b:25", from: x@y.z, headers: {X-Any: x}}]
+    pagerduty_configs: [{routing_key: x, details: {any: x}, links: [{href: x, text: x}]}]
+    opsgenie_configs: [{api_key: x, details: {any: x}}]
+    webhook_configs:
+      - url: http://x
+        payload: {any: {thing: [1]}}
+        http_config:
+          http_headers: {X-Scope-OrgID: {values: [a]}}
+          proxy_connect_header: {X-Any: [a]}
+          oauth2: {client_id: x, token_url: x, endpoint_params: {any: x}}
+    jira_configs: [{project: x, issue_type: x, summary: text, description: {template: x},
+                    fields: {customfield_1: {any: x}}}]
+tracing: {endpoint: x, headers: {any: x}}
+"${EXTRA}": {}
+""")
+    assert [e for e in _errors(cfg) if e[0] in ("unknown-key", "bad-value")] == []
+
+
+def test_every_integration_has_its_keys():
+    from amlint.keys import RECEIVER
+    from amlint.linter import _INTEGRATION_KEYS, _SECRET_FIELDS
+    assert _INTEGRATION_KEYS - {"grafana_managed_receiver_configs"} == {
+        key for key in RECEIVER if key.endswith("_configs")}
+    for section, fields in _SECRET_FIELDS.items():
+        if section != "global":
+            [known] = RECEIVER[section]
+            for field, (file_field, _) in fields.items():
+                *above, name = field.split(".")
+                place = known[above[0]] if above else known
+                assert name in place and (file_field is None or file_field in place), field
+
+
+def test_unknown_key_in_the_commands(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "bad.yml").write_text(_VALUES.replace("receiver: b", "reciever: b"))
+    (tmp_path / "ok.yml").write_text(_VALUES.replace(
+        "    - {receiver: b", "    # amlint: disable=unknown-key\n    - {reciever: b"))
+    code, out, _ = _main(capsys, "check", "bad.yml", "--format", "json")
+    [f] = [f for f in json.loads(out) if f["level"] == "error"]
+    assert code == 1 and (f["code"], f["line"]) == ("unknown-key", 7)
+    assert _main(capsys, "check", "ok.yml")[0] == 0
+    code, out, err = _main(capsys, "route", "bad.yml", "a=1")
+    assert code == 0 and "b" in out
+    assert err == f"warning: bad.yml:7: Unknown key 'reciever'. Did you mean receiver? {_REFUSES}\n"
+    # fix leaves a key alone that it can't be sure of
+    text = _VALUES.replace("match: {a: \"2\"}", "matc: {a: \"2\"}")
+    (tmp_path / "fix.yml").write_text(text)
+    _main(capsys, "fix", "fix.yml")
+    assert 'matc: {a: "2"}' in (tmp_path / "fix.yml").read_text()
+
+
+def test_a_running_alertmanager_knows_its_keys(running, capsys):
+    """It has loaded them, so a newer one may have keys that amlint doesn't know."""
+    running.config = _DEPLOYED.replace("receiver: default\n", "receiver: default\n  new_key: 1\n")
+    _, out, err = _main(capsys, "check", running.url, "--format", "json")
+    assert "unknown-key" not in out and err == ""
+    assert _main(capsys, "route", running.url, "team=db")[2] == ""
