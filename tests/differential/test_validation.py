@@ -142,7 +142,9 @@ def places(spec, path=(), seen=None):
         seen.add(id(spec))
         if "*" not in spec:
             yield path, spec
-        for key, inner in spec.items():
+        # event_recorder last: what it shares, such as http_config, comes from a place where
+        # Alertmanager names the keys it doesn't know (see refused_keys)
+        for key, inner in sorted(spec.items(), key=lambda item: item[0] == "event_recorder"):
             yield from places(inner, (*path, "X" if key == "*" else key), seen)
 
 
@@ -160,6 +162,18 @@ def yaml_keys(binary: str) -> set:
         return {m.decode() for m in re.findall(rb'yaml:"([A-Za-z_][A-Za-z0-9_]*)', f.read())}
 
 
+def refused_keys(amtool, workdir, path, names, output) -> set:
+    """The keys at a path that Alertmanager doesn't know, from what it says about a config with all
+    of them. In the outputs of event_recorder, 0.35 only says that something is wrong. There each
+    key gets a config of its own."""
+    vague = "invalid event_recorder"
+    if vague not in output:
+        return set(re.findall(r"field (\S+) not found in type", output))
+    files = [write_config(with_keys(path, {name: None}), workdir, f"key-{i}.yml")
+             for i, name in enumerate(names)]
+    return {name for name, said in zip(names, amtool.check_configs(files)) if vague in said}
+
+
 @pytest.mark.parametrize("path, spec", [
     pytest.param(path, spec, id=".".join(path) or "top level") for path, spec in places(CONFIG)])
 def test_keys(amtool, workdir, monkeypatch, path, spec):
@@ -168,9 +182,9 @@ def test_keys(amtool, workdir, monkeypatch, path, spec):
     names = sorted(yaml_keys(amtool.path) | set(spec) | {"nonsense"})
     file = write_config(with_keys(path, dict.fromkeys(names)), workdir, "keys.yml")
     accepted, output = amtool.check_config(file)
-    theirs = set(re.findall(r"field (\S+) not found in type", output))
-    if "nonsense" not in theirs and path and path[0] in theirs:
-        pytest.skip(f"Alertmanager {amtool.version} has no {path[0]}")
+    theirs = refused_keys(amtool, workdir, path, names, output)
+    if "nonsense" not in theirs and theirs & set(path):
+        pytest.skip(f"Alertmanager {amtool.version} has no {', '.join(theirs & set(path))}")
     assert not accepted and "nonsense" in theirs, output
     amtool.aim()
     with open(file, encoding="utf-8") as f:
