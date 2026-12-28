@@ -132,6 +132,10 @@ class Change:
 
 
 KINDS = ("losing", "later", "gaining", "sooner")
+# How the reports list the changes: a title, and the kinds below it
+SECTIONS = (("Alerts that lose a receiver", ("losing",)),
+            ("Alerts that come later", ("later",)),
+            ("Other changes", ("gaining", "sooner")))
 
 
 @dataclass

@@ -834,6 +834,7 @@ later: check that list yourself. Use `--exit-zero` when a change moves alerts on
 | `--step DURATION` | How often to look for firing alerts, such as `30s` or `5m`. The default is `1m` |
 | `--export FILE` | Also save the alerts to a file. Without configs, only save them |
 | `--format json` | JSON output. `text` is the default |
+| `--format markdown` | A report for a [pull-request comment](#replay-markdown) |
 | `--exit-zero` | Exit `0` even if an alert loses a receiver |
 | `--input-format`, `--matcher-strategy` | As for [`check`](#check) |
 
@@ -919,6 +920,51 @@ from your own numbers all the same: `replay` knows when an alert fired only to t
 minute by default, so two alerts seconds apart may share a notification in one and not in the
 other. For the same reason, an alert of a minute or two may be lost in one and sent in the
 other. Compare the two columns with each other rather than with your Slack channel.
+
+### Post the replay as a PR comment { #replay-markdown }
+
+`--format markdown` prints the same report for a pull-request comment:
+
+```bash
+amlint replay main.yml alertmanager.yml --history alerts.json --format markdown
+```
+
+```markdown
+### amlint replay
+
+**5 alerts lose a receiver** · **2 reach nobody** · 1 comes later · 0 only gain one · 4 unchanged
+
+10 alerts fired from 2026-11-22 19:30 to 2026-12-22 19:30 UTC, the first at 2026-11-23 19:30.
+
+#### Alerts that lose a receiver
+
+| alert | times | what changes | latest, UTC |
+| --- | --- | --- | --- |
+| **DiskFilling** `severity=warning, team=infra` | 2 | no longer `infra-slack`: muted by `weekends`<br>**nobody gets it** | 2026-12-19 22:05, `instance=web-4` |
+| **PostgresDown** `env=prod, severity=critical, team=db` | 3 | no longer `db-pager`<br>now `db-slack` | 2026-12-20 03:12, `instance=db-1` |
+
+#### Alerts that come later
+
+| alert | times | what changes | latest, UTC |
+| --- | --- | --- | --- |
+| **ReplicationLag** `instance=db-2, severity=warning, team=db` | 1 | `db-slack` 40m later: inhibited by `inhibit_rules[0]` (`alertmanager.yml:18:5`) while `alertname=NodeDown, instance=db-2, severity=critical, team=infra` fires | 2026-12-09 11:05 |
+
+#### Notifications each receiver gets
+
+| receiver | integration | before | after | change |
+| --- | --- | --- | --- | --- |
+| `db-pager` | pagerduty | 6 | 0 | -6 |
+| `db-slack` | slack | 2 | 5 | +3 |
+| `infra-slack` | slack | 4 | 2 | -2 |
+| **all receivers** |  | 183 | 178 | -5 |
+
+1 other gets as many as before.
+```
+
+- Each table has at most 50 rows, the worst first. A line below it says how many it leaves out.
+- The labels are those of real alerts, so anyone who can read the pull request sees them.
+
+The [GitHub Action](github-action.md#replay) posts this report for you.
 
 ### A Prometheus that needs a login { #replay-login }
 

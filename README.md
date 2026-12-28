@@ -211,12 +211,13 @@ notifications, and reject the same configs. The few known differences are listed
 
 With `diff-base` the action also posts one PR comment, updated on every push. It shows which
 alerts now reach different receivers and which findings are new or fixed. It needs
-`permissions: pull-requests: write`.
+`permissions: pull-requests: write`. From 0.9 it can also
+[replay the alerts that really fired](https://danikdanik2013.github.io/amlint/github-action/#replay).
 [Action docs →](https://danikdanik2013.github.io/amlint/github-action/)
 
 **Anywhere else:** `pip install amlint && amlint check alertmanager.yml --strict`. Use
 `--format github`, `--format sarif` (GitHub Code Scanning), `--format json`, or
-`amlint diff --format markdown` for a PR comment.
+`amlint diff --format markdown` for a PR comment. `amlint replay` has that format too.
 
 **pre-commit:**
 

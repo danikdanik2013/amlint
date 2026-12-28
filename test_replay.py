@@ -2,24 +2,38 @@
 Run: python3 -m pytest test_replay.py -v"""
 
 import json
+import os
 import random
+import re
 import shutil
 import socket
 import ssl
 import subprocess
+import sys
 import threading
 import time
 from collections import defaultdict
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+import yaml
 
 from amlint import history, notifications
-from amlint.cli import _rough_duration, main
-from amlint.history import DAY, MAX_POINTS, Alert, History, HistoryError, chunks, fetch
+from amlint.cli import main
+from amlint.history import (
+    DAY,
+    MAX_POINTS,
+    Alert,
+    History,
+    HistoryError,
+    chunks,
+    fetch,
+    rough_duration,
+)
 from amlint.httpconfig import HTTPConfigError, Login, load, parse_header
 from amlint.notifications import Firing
 from amlint.replay import KINDS, Side, replay
@@ -894,7 +908,7 @@ receivers""")
     (45, "45s"), (300, "5m"), (330, "5m 30s"), (3 * HOUR, "3h"), (3 * HOUR + 59, "3h"),
     (2 * DAY + 5 * HOUR + 60, "2d 5h"), (DAY + 60, "1d")])
 def test_rough_durations(seconds, text):
-    assert _rough_duration(seconds) == text
+    assert rough_duration(seconds) == text
 
 
 def test_cli_equal_configs_change_nothing(prometheus, files, capsys):
@@ -936,6 +950,243 @@ def test_cli_passes_on_warnings_from_prometheus(prometheus, files, capsys):
     prometheus.warnings = ["a store is [down]"]
     _, _, err = run(capsys, "old.yml", "old.yml", "--prometheus", prometheus.url)
     assert err == "warning: from Prometheus: a store is [down]\n"
+
+
+# ── The report for a pull request ────────────────────────────────────
+
+WEEKENDS = ("time_intervals:\n  - name: weekends\n    time_intervals:\n"
+            "      - weekdays: [saturday, sunday]\n")
+MUTED = OLD.replace('matchers: [team="db"]\n',
+                    'matchers: [team="db"]\n      mute_time_intervals: [weekends]\n') + WEEKENDS
+
+
+def markdown(capsys, *argv):
+    code, out, err = run(capsys, "old.yml", "new.yml", "--format", "markdown", *argv)
+    assert err == ""
+    return code, out
+
+
+def test_markdown_report(prometheus, files, capsys):
+    prometheus.fire("2026-12-10 08:00", alertname="Down", team="db", severity="critical",
+                    instance="db-1")
+    prometheus.fire("2026-12-20 03:12", alertname="Down", team="db", severity="critical",
+                    instance="db-2")
+    prometheus.fire("2026-12-20 03:12", alertname="Slow", team="db", severity="warning")
+    prometheus.fire("2026-12-20 03:12", alertname="Other")
+    code, out = markdown(capsys, "--prometheus", prometheus.url)
+    assert code == 1
+    assert out == """\
+### amlint replay
+
+**2 alerts lose a receiver** · 0 only gain one · 2 unchanged
+
+4 alerts fired from 2026-11-22 19:30 to 2026-12-22 19:30 UTC, the first at 2026-12-10 08:00.
+
+#### Alerts that lose a receiver
+
+| alert | times | what changes | latest, UTC |
+| --- | --- | --- | --- |
+| **Down** `severity=critical, team=db` | 2 | no longer `db-pager`<br>now `db-slack` | \
+2026-12-20 03:12, `instance=db-2` |
+
+#### Notifications each receiver gets
+
+| receiver | integration | before | after | change |
+| --- | --- | --- | --- | --- |
+| `db-pager` | pagerduty | 4 | 0 | -4 |
+| `db-slack` | slack | 1 | 3 | +2 |
+| **all receivers** |  | 7 | 5 | -2 |
+
+1 other gets as many as before.
+"""
+    assert run(capsys, "old.yml", "new.yml", "--format", "markdown", "--exit-zero",
+               "--prometheus", prometheus.url)[0] == 0
+
+
+def test_markdown_says_why(prometheus, files, capsys):
+    prometheus.fire("2026-12-19 03:05", alertname="Slow", team="db")  # Saturday
+    prometheus.fire("2026-12-18 23:58", 60 * 60, alertname="Full", team="db", pod="0")
+    prometheus.fire("2026-12-19 20:00", 40 * 60, alertname="Late", team="db", pod="1")
+    prometheus.fire("2026-12-20 20:00", 40 * 60, alertname="Late", team="db", pod="2")
+    files(new=MUTED)
+    code, out = markdown(capsys, "--prometheus", prometheus.url)
+    assert code == 1
+    assert "\n**1 alert loses a receiver** · **1 reaches nobody** · 2 come later · " in out
+    assert ("| **Slow** `team=db` | 1 | no longer `db-slack`: muted by `weekends`<br>"
+            "**nobody gets it** | 2026-12-19 03:05 |\n") in out
+    assert ("#### Alerts that come later\n\n"
+            "| alert | times | what changes | latest, UTC |\n| --- | --- | --- | --- |\n"
+            "| **Late** `team=db` | 2 | `db-slack` up to 1d 4h later: muted by `weekends` | "
+            "2026-12-20 20:00, `pod=2` |\n") in out
+
+    files(old=MUTED, new=OLD)
+    code, out = markdown(capsys, "--prometheus", prometheus.url)
+    assert code == 0 and "lose a receiver\n\n|" not in out
+    assert "\n0 alerts lose a receiver · 1 only gains one · 2 come sooner · 1 unchanged\n" in out
+    assert "#### Other changes\n" in out
+    assert "| now `db-slack`, before: muted by `weekends` |" in out
+    assert "| `db-slack` up to 1d 4h sooner, before: muted by `weekends` |" in out
+
+    files(old=OLD, new=OLD.replace("receiver: db-slack\n", 'receiver: "null"\n')
+          + "  - name: 'null'\n")
+    _, out = markdown(capsys, "--prometheus", prometheus.url)
+    assert "no longer `db-slack`<br>**nobody gets it** (`null`: no integration) |" in out
+
+
+def test_markdown_of_equal_configs_is_short(prometheus, files, capsys):
+    prometheus.fire("2026-12-20 03:05", alertname="Slow", team="db")
+    files(new=OLD)
+    assert markdown(capsys, "--prometheus", prometheus.url) == (0, """\
+### amlint replay
+
+Every alert reaches the same receivers · every receiver gets as many notifications as before
+
+1 alert fired from 2026-11-22 19:30 to 2026-12-22 19:30 UTC, the first at 2026-12-20 03:05.
+""")
+    # only the grouping changes
+    files(new=OLD.replace("  receiver: default\n", "  receiver: default\n  group_by: [pod]\n"))
+    prometheus.fire("2026-12-20 03:05", alertname="Slow", team="db", pod="1")
+    code, out = markdown(capsys, "--prometheus", prometheus.url)
+    assert code == 0 and "\nEvery alert reaches the same receivers\n" in out
+    assert "| `db-slack` | slack | 1 | 2 | +1 |\n" in out
+    assert "all receivers" not in out and "as many as before" not in out
+
+
+def test_markdown_shows_alert_and_config_text_as_it_is(prometheus, files, capsys):
+    files(new=OLD + "inhibit_rules:\n  - source_matchers: [alertname=~\"@org.*\"]\n"
+                    "    target_matchers: [team=\"db\"]\n")
+    prometheus.fire("2026-12-21 03:00", 30, alertname="@org/team #1", x="a|b`c")
+    prometheus.fire("2026-12-21 03:05", alertname="<b>*Slow*|", team="db", pod="see #12 @me")
+    prometheus.fire("2026-12-21 13:05", alertname="", team="db", pod="1")
+    code, out = markdown(capsys, "--prometheus", prometheus.url)
+    assert code == 1
+    row = next(line for line in out.splitlines() if "Slow" in line)
+    assert row == (
+        "| **\\<b\\>\\*Slow\\*\\|** `pod=see #12 @me, team=db` | 1 | no longer `db-slack`: "
+        "inhibited by `inhibit_rules[0]` (`new.yml:16:5`) while "
+        "``alertname=@org/team #1, x=a\\|b`c`` fires<br>**nobody gets it** | 2026-12-21 03:05 |")
+
+
+def test_markdown_tables_are_capped(prometheus, files, capsys):
+    for i in range(60):
+        prometheus.fire("2026-12-21 03:05", alertname=f"A{i:02}", team="db", severity="critical")
+    _, out = markdown(capsys, "--prometheus", prometheus.url)
+    assert "**60 alerts lose a receiver**" in out
+    assert out.count("no longer `db-pager`") == 50 and "\n…and 10 more kinds of alerts\n" in out
+
+
+# ── The GitHub Action ────────────────────────────────────────────────
+
+REPOSITORY = Path(__file__).resolve().parent
+ACTION = yaml.safe_load((REPOSITORY / "action.yml").read_text())
+
+
+def test_the_action_declares_and_documents_its_inputs():
+    used = set(re.findall(r"inputs\.([a-z-]+)", json.dumps(ACTION["runs"])))
+    assert used == set(ACTION["inputs"])
+    table = (REPOSITORY / "docs" / "github-action.md").read_text()
+    assert sorted(re.findall(r"^\| `([a-z-]+)` \| ", table, re.M)) == sorted(ACTION["inputs"])
+
+
+@pytest.fixture
+def pull_request(files, tmp_path, monkeypatch):
+    """Runs the step of the Action that writes the comment, in a pull request that changes
+    alertmanager.yml from OLD to `new`. Returns (exit code, log, comment)."""
+    if not (shutil.which("bash") and shutil.which("git")):
+        pytest.skip("needs bash and git")
+    (step,) = (s for s in ACTION["runs"]["steps"] if s.get("id") == "routing-diff")
+    repo, tools = tmp_path / "repo", tmp_path / "bin"
+    repo.mkdir()
+    tools.mkdir()
+    for name, args in (("amlint", "-m amlint.cli"), ("python", "")):
+        (tools / name).write_text(f'#!/bin/sh\nexec "{sys.executable}" {args} "$@"\n')
+        (tools / name).chmod(0o755)
+    env = {**os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
+           "PYTHONPATH": str(REPOSITORY), "RUNNER_TEMP": str(tmp_path),
+           "GITHUB_OUTPUT": str(tmp_path / "output"), "GIT_CONFIG_GLOBAL": os.devnull,
+           "GIT_CONFIG_NOSYSTEM": "1", "GITHUB_STEP_SUMMARY": str(tmp_path / "summary")}
+    for who in ("AUTHOR", "COMMITTER"):
+        env.update({f"GIT_{who}_NAME": "test", f"GIT_{who}_EMAIL": "test@example.com"})
+
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=repo, env=env, check=True,
+                              capture_output=True, text=True).stdout.strip()
+    git("init", "-q")
+    (repo / "alertmanager.yml").write_text(OLD)
+    git("add", ".")
+    git("commit", "-q", "-m", "base")
+    base = git("rev-parse", "HEAD")
+
+    def go(new=NEW, **inputs):
+        (repo / "alertmanager.yml").write_text(new)
+        given = {"config-path": "alertmanager.yml", "diff-base": base,
+                 **{k.replace("_", "-"): v for k, v in inputs.items()}}
+        values = {name: re.sub(
+            r"\$\{\{ inputs\.([a-z-]+) \}\}",
+            lambda m: given.get(m[1], ACTION["inputs"][m[1]].get("default", "")), value)
+            for name, value in step["env"].items()}
+        report = tmp_path / "amlint-routing-diff.md"
+        if report.exists():
+            report.unlink()
+        p = subprocess.run(["bash", "-c", step["run"]], cwd=repo, env={**env, **values},
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
+        assert not (repo / "alertmanager.yml@base").exists()
+        return p.returncode, p.stdout, report.read_text() if report.exists() else ""
+    return go
+
+
+def test_the_action_replays_from_a_file(prometheus, files, capsys, pull_request, tmp_path):
+    prometheus.fire("2026-12-20 03:12", alertname="Down", team="db", severity="critical")
+    assert run(capsys, "--prometheus", prometheus.url, "--export", "alerts.json")[0] == 0
+    code, log, comment = pull_request(replay_history=str(tmp_path / "alerts.json"))
+    assert (code, log) == (0, "")
+    lines = comment.splitlines()
+    assert lines[:4] == ["<!-- amlint-routing-diff -->", "### amlint replay", "",
+                         "**1 alert loses a receiver** · 0 only gain one · 0 unchanged"]
+    assert lines.index("### amlint diff") > lines.index("#### Notifications each receiver gets")
+    assert lines[lines.index("### amlint diff") - 1] == ""
+    assert lines[-1].startswith("<sub>Compared with `alertmanager.yml` at ")
+    assert (tmp_path / "summary").read_text() == comment
+    # without the inputs, and when the config is the same, there is only the diff
+    assert "amlint replay" not in pull_request()[2]
+    assert "amlint replay" not in pull_request(
+        new=OLD, replay_history=str(tmp_path / "alerts.json"))[2]
+
+
+def test_the_action_replays_from_prometheus_with_a_login(prometheus, files, pull_request, tmp_path):
+    # the server's clock is the one of the test, the Action's is not
+    prometheus.fire(int(time.time()) // 60 * 60 - 2 * HOUR, alertname="Down", team="db",
+                    severity="critical")
+    prometheus.wants = {"Authorization": "Bearer hunter2", "X-Scope-OrgID": "team-a"}
+    login = "Authorization: Bearer hunter2\n\nX-Scope-OrgID: team-a\n"
+    code, log, comment = pull_request(replay_prometheus=prometheus.url, replay_days="2",
+                                      replay_headers=login)
+    assert (code, log) == (0, "") and "**1 alert loses a receiver**" in comment
+    assert int(prometheus.requests[-1][1]["end"]) - int(prometheus.requests[0][1]["start"]) \
+        == 2 * DAY
+    (tmp_path / "http.yml").write_text(
+        "bearer_token: hunter2\nhttp_headers: {X-Scope-OrgID: {values: [team-a]}}")
+    code, log, comment = pull_request(replay_prometheus=prometheus.url, replay_days="2",
+                                      replay_http_config=str(tmp_path / "http.yml"))
+    assert (code, log) == (0, "") and "**1 alert loses a receiver**" in comment
+
+
+def test_the_action_says_so_when_the_replay_fails(prometheus, files, pull_request):
+    prometheus.wants = {"Authorization": "Bearer hunter2"}
+    # as in a pull request from a fork, where secrets are empty
+    for headers in ("", "Authorization: Bearer "):
+        code, log, comment = pull_request(replay_prometheus=prometheus.url, replay_days="1",
+                                          replay_headers=headers)
+        assert code == 0 and "::warning title=amlint replay::" in log
+        assert ("needs a login" if not headers else "has no value") in " ".join(log.split())
+        assert "### amlint replay\n\nThe alerts that really fired were not replayed" in comment
+        assert "\n\n### amlint diff\n\n**1 routing change**" in comment
+
+
+def test_the_action_needs_a_base_to_replay(pull_request):
+    code, log, comment = pull_request(diff_base="", replay_history="alerts.json")
+    assert code == 1 and comment == ""
+    assert log.startswith("::error title=amlint replay::") and "need diff-base" in log
 
 
 # ── Export and import ────────────────────────────────────────────────

@@ -41,8 +41,33 @@ inputs:
       (fetch-depth: 0). Ignored on other events.
     required: false
     default: ''
+  replay-history:
+    description: >-
+      File with the alerts that really fired, from `amlint replay --export`. The PR comment then
+      shows which of them would lose a receiver. Needs diff-base and amlint 0.9.0. The comment
+      has labels of those alerts, so mind who can read it.
+    required: false
+    default: ''
+  replay-prometheus:
+    description: 'Address of a Prometheus to read those alerts from, in place of replay-history'
+    required: false
+    default: ''
+  replay-days:
+    description: 'How many days back to read from replay-prometheus (defaults to 30)'
+    required: false
+    default: ''
+  replay-headers:
+    description: >-
+      Headers for replay-prometheus, one "Name: value" per line, such as a token from a secret
+      or X-Scope-OrgID
+    required: false
+    default: ''
+  replay-http-config:
+    description: 'File with the login for replay-prometheus, as in `amlint replay --http-config`'
+    required: false
+    default: ''
   github-token:
-    description: 'Token for posting the routing diff comment'
+    description: 'Token for posting the PR comment'
     required: false
     default: ${{ github.token }}
 
@@ -107,7 +132,7 @@ runs:
     - name: Routing diff
       id: routing-diff
       if: >-
-        inputs.diff-base != '' &&
+        (inputs.diff-base != '' || inputs.replay-history != '' || inputs.replay-prometheus != '') &&
         (github.event_name == 'pull_request' || github.event_name == 'pull_request_target')
       shell: bash
       env:
@@ -115,8 +140,17 @@ runs:
         AMLINT_BASE: ${{ inputs.diff-base }}
         AMLINT_IGNORE: ${{ inputs.ignore }}
         AMLINT_ONLY: ${{ inputs.only }}
+        AMLINT_HISTORY: ${{ inputs.replay-history }}
+        AMLINT_PROMETHEUS: ${{ inputs.replay-prometheus }}
+        AMLINT_DAYS: ${{ inputs.replay-days }}
+        AMLINT_HEADERS: ${{ inputs.replay-headers }}
+        AMLINT_HTTP_CONFIG: ${{ inputs.replay-http-config }}
       run: |
         set -euo pipefail
+        if [ -z "$AMLINT_BASE" ]; then
+          echo "::error title=amlint replay::replay-history and replay-prometheus need diff-base, the commit with the config to compare with."
+          exit 1
+        fi
         if ! git rev-parse --verify --quiet "$AMLINT_BASE^{commit}" > /dev/null; then
           echo "::error title=amlint diff-base::'$AMLINT_BASE' is not in this checkout. Check out with fetch-depth: 0, or fetch the base commit before this step."
           exit 1
@@ -153,9 +187,31 @@ runs:
           echo "::warning title=amlint diff-base::amlint diff failed (exit $rc), so there is no routing diff."
           exit 0
         fi
+
+        # The alerts that really fired go first: they are what the change would have done.
+        : > "$report.replay"
+        if [ -n "$AMLINT_HISTORY$AMLINT_PROMETHEUS" ] && [ "$unchanged" = "false" ]; then
+          set -- replay "$old" "$AMLINT_CONFIG" --format markdown --exit-zero
+          if [ -n "$AMLINT_HISTORY" ]; then set -- "$@" --history "$AMLINT_HISTORY"; fi
+          if [ -n "$AMLINT_PROMETHEUS" ]; then set -- "$@" --prometheus "$AMLINT_PROMETHEUS"; fi
+          if [ -n "$AMLINT_DAYS" ]; then set -- "$@" --days "$AMLINT_DAYS"; fi
+          if [ -n "$AMLINT_HTTP_CONFIG" ]; then set -- "$@" --http-config "$AMLINT_HTTP_CONFIG"; fi
+          while IFS= read -r header; do
+            if [ -n "$header" ]; then set -- "$@" --header "$header"; fi
+          done <<< "$AMLINT_HEADERS"
+          if ! amlint "$@" > "$report.replay"; then
+            echo "::warning title=amlint replay::amlint replay failed, so the comment doesn't show what happens to the alerts that really fired. The log of this step says why."
+            {
+              echo "### amlint replay"
+              echo
+              echo "The alerts that really fired were not replayed: the log of the job says why."
+            } > "$report.replay"
+          fi
+          echo >> "$report.replay"
+        fi
         {
           echo "<!-- amlint-routing-diff -->"
-          cat "$report.body"
+          cat "$report.replay" "$report.body"
           echo
           echo "<sub>$footer Updated on every push.</sub>"
         } > "$report"
@@ -216,7 +272,7 @@ runs:
         import json, sys
         body = open(sys.argv[1], encoding="utf-8").read()
         if len(body) > 65000:  # GitHub rejects comments over 65536 characters
-            body = body[:65000] + "\n\n…truncated, run amlint diff locally for the rest\n"
+            body = body[:65000] + "\n\n…truncated, run amlint locally for the rest\n"
         json.dump({"body": body}, open(sys.argv[2], "w", encoding="utf-8"))
         ' "$AMLINT_REPORT" "$tmp/payload.json"
 
